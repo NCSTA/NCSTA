@@ -15,12 +15,14 @@ internal static class Program
     {
         if (args.Contains("--smoke-test"))
         {
+            var window = ManagerWindow.Create(true);
+            window.Close();
             using var model = new BrowserModel(true);
             model.VerifyAsync().GetAwaiter().GetResult();
             return 0;
         }
 
-        return new Application().Run(new BrowserWindow(args.Contains("--mock")));
+        return new Application().Run(ManagerWindow.Create(args.Contains("--mock")));
     }
 }
 
@@ -62,101 +64,6 @@ internal sealed class BrowserModel(bool mock) : IDisposable
     }
 }
 
-internal sealed class BrowserWindow : Window
-{
-    private readonly BrowserModel model;
-    private readonly StackPanel panel = new() { Margin = new Thickness(20) };
-    private readonly TextBox server = new() { Text = "https://" };
-    private readonly TextBox username = new();
-    private readonly PasswordBox password = new();
-    private readonly ComboBox configurations = new() { DisplayMemberPath = "Name" };
-    private readonly ComboBox views = new() { DisplayMemberPath = "Name" };
-    private readonly ComboBox zones = new() { DisplayMemberPath = "Name" };
-    private readonly TextBox id = new();
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly TextBox output = new() { IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
-        MinHeight = 150, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 260 };
-
-    public BrowserWindow(bool mock)
-    {
-        model = new BrowserModel(mock);
-        Title = mock ? "BlueCat DNS Manager — Mock BAM" : "BlueCat DNS Manager — Read only";
-        Width = 720;
-        Height = 760;
-        Content = new ScrollViewer { Content = panel };
-        if (!mock)
-        {
-            Field("BAM HTTPS URL", server);
-            Field("Username", username);
-            Field("Password", password);
-        }
-        Button("Connect", async () =>
-        {
-            configurations.ItemsSource = views.ItemsSource = zones.ItemsSource = null;
-            try { configurations.ItemsSource = await model.ConnectAsync(server.Text, username.Text, password.Password); }
-            finally { password.Clear(); }
-        });
-        Button("Disconnect", async () =>
-        {
-            await model.DisconnectAsync();
-            configurations.ItemsSource = views.ItemsSource = zones.ItemsSource = null;
-            output.Clear();
-        });
-        Field("Configuration", configurations);
-        Button("Load views", async () =>
-        {
-            zones.ItemsSource = views.ItemsSource = null;
-            views.ItemsSource = await model.ViewsAsync(Selected(configurations));
-        });
-        Field("View", views);
-        Button("Load zones", async () => zones.ItemsSource = await model.ZonesAsync(Selected(views)));
-        Field("Zone", zones);
-        Button("Open subzones", async () => zones.ItemsSource = await model.SubzonesAsync(Selected(zones)));
-        Button("Show records", async () =>
-        {
-            var records = await model.RecordsAsync(Selected(zones));
-            output.Text = records.Count == 0 ? "No records." :
-                string.Join(Environment.NewLine, records.Select(r => $"{r.Name}   {r.Type}   ID {r.Id}"));
-        });
-        id.Text = mock ? "42" : "";
-        Field("Deployment ID", id);
-        Button("Check status", async () =>
-        {
-            if (!long.TryParse(id.Text, out var value) || value <= 0)
-                throw new ArgumentException("Enter a positive deployment ID.");
-            output.Text = JsonSerializer.Serialize(await model.DeploymentAsync(value),
-                new JsonSerializerOptions { WriteIndented = true });
-        });
-        panel.Children.Add(status);
-        panel.Children.Add(output);
-        Closed += (_, _) => model.Dispose();
-    }
-
-    private static long Selected(ComboBox box) => box.SelectedItem is Resource row
-        ? row.Id : throw new InvalidOperationException("Select an item first.");
-
-    private void Field(string label, Control control)
-    {
-        panel.Children.Add(new Label { Content = label, Target = control });
-        panel.Children.Add(control);
-    }
-
-    private void Button(string label, Func<Task> action)
-    {
-        var button = new Button { Content = label, Margin = new Thickness(0, 4, 0, 4) };
-        button.Click += async (_, _) =>
-        {
-            panel.IsEnabled = false;
-            status.Text = "Working…";
-            output.Clear();
-            try { await action(); status.Text = "Ready"; }
-            catch (Exception error) { status.Text = error.Message; }
-            finally { panel.IsEnabled = true; }
-        };
-        panel.Children.Add(button);
-    }
-}
-
 internal sealed class MockBam : HttpMessageHandler
 {
     private int statusChecks;
@@ -176,6 +83,7 @@ internal sealed class MockBam : HttpMessageHandler
             ("GET", "/api/v2/configurations") => """{"data":[{"id":1,"type":"Configuration","name":"Demo"}]}""",
             ("GET", "/api/v2/configurations/1/views") => """{"data":[{"id":2,"type":"View","name":"Internal"}]}""",
             ("GET", "/api/v2/views/2/zones") => """{"data":[{"id":3,"type":"Zone","name":"example.test"}]}""",
+            ("GET", "/api/v2/zones/4/zones") => """{"data":[]}""",
             ("GET", "/api/v2/zones/3/zones") => """{"data":[{"id":4,"type":"Zone","name":"lab.example.test"}]}""",
             ("GET", "/api/v2/zones/3/resourceRecords") or ("GET", "/api/v2/zones/4/resourceRecords") =>
                 """{"data":[{"id":5,"type":"HostRecord","name":"www"}]}""",
