@@ -15,7 +15,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("CSV quoting and guardrails", Csv),
     ("Logout clears credentials", Logout),
     ("Repeated pagination link rejected", Cycle),
-    ("Deployment monitoring reads fresh status", Monitor)
+    ("Deployment monitoring reads fresh status", Monitor),
+    ("Read-only operator workflow and token fallback", RoadmapTests.ReadOnlyWorkflow),
+    ("Deployment monitoring honors cancellation", RoadmapTests.DeploymentCancellation)
 };
 int failed = 0;
 foreach (var test in tests)
