@@ -18,6 +18,8 @@
         'Group-PfxFindingByOwner',
         'ConvertTo-PfxHtmlText',
         'New-PfxNoticeSubject',
+        'Get-PfxReplyOption',
+        'New-PfxReplyLink',
         'New-PfxNoticeHtml',
         'ConvertTo-PfxAttachmentCsv',
         'New-PfxMailMessage',

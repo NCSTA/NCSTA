@@ -145,12 +145,33 @@ $result
 
 ## Email Design
 
-- Table-based layout with inline styles, the same approach as [Server-Retirement](../../Tools/Server-Retirement/README.md), with a 700px MSO ghost table so it fits the Outlook classic reading pane. Vertical gaps are spacer rows, because Outlook classic ignores `margin` on tables, and every shaded cell carries a `bgcolor` attribute. It uses only `#007b86`, `#f4f4f4` and `#ffffff`, in Segoe UI.
-- **No file table with columns.** Outlook classic renders with the Word engine, which ignores `table-layout:fixed`, so long unbroken paths push columns off screen or squash them. Each file is a full-width block instead (file name, folder, last modified) under a header bar per server (name, domain, OS, STIG, file count). Long text wraps at the edge of the block on every client.
-- `<wbr>` after `\`, `_`, `-` and `.` gives browsers, Outlook on the web, new Outlook and phones clean places to wrap. `<wbr>` is not copied with the text, so pasted paths stay exact. Zero-width spaces are never used because they break copy and paste.
-- **No scrolling box.** `overflow:auto` boxes are ignored by Outlook classic and Gmail, so the full list would still show (or be cut off). Every file is listed in the body, and the CSV attachment has the exact full paths. Use `MaxRowsInBody` if an owner has hundreds of files. The log warns when an email is over about 100 KB, where Gmail starts to clip.
-- The attachment is UTF-8 with BOM so Excel opens it cleanly. Values that start with `=`, `+`, `-` or `@` are prefixed with `'` so Excel does not run them as formulas.
-- The email is marked High importance.
+The email is written for a busy engineer who will read the first few lines and nothing else:
+
+1. **Headline:** the action and the deadline, for example "ACTION REQUIRED BY WEDNESDAY, DECEMBER 30, 2026 / Remove 10 certificate files from 2 servers".
+2. **Two sentences:** what was found, which STIG it fails, the reply-by date, and that we will not delete anything for them.
+3. **Three one-click answers:** A Files removed, B Keep: an app needs them, C Not sure. Each is a `mailto:` link to `ReplyTo` that opens a pre-filled reply. The subject is tagged `PFX-RESPONSE yyyy-MM <letter>: <owner>` so replies can be sorted with an Outlook rule now and parsed later. For a mix of answers, owners fill in the Owner Action column of the attached CSV. Plain "reply with A, B or C" always works as a fallback.
+4. **Files found:** a compact list grouped by server (name, OS, STIG), one line per file with its folder below.
+5. **Small print:** the deletion warning, the STIG reason and the ABRJ path for C.
+
+Layout rules:
+
+- **Table-based layout with inline styles.** The same approach as [Server-Retirement](../../Tools/Server-Retirement/README.md).
+  - A 700px MSO ghost table, so the email fits the Outlook classic reading pane.
+  - Vertical gaps are spacer rows, because Outlook classic ignores `margin` on tables.
+  - Every shaded cell carries a `bgcolor` attribute.
+  - Colors are only `#007b86`, `#f4f4f4` and `#ffffff`, in Segoe UI.
+- **Buttons** are full-width table cells with a link, which works in Outlook classic without VML and stacks cleanly on phones.
+- **No file table with columns.** Outlook classic ignores `table-layout:fixed`, so long paths would push or squash columns. Long text wraps inside full-width cells instead.
+- **Wrapping long text.** `<wbr>` after `\`, `_`, `-` and `.` gives browsers, Outlook on the web, new Outlook and phones clean wrap points, and it is not copied with the text. Zero-width spaces are never used because they break copy and paste.
+- **No scrolling box.** `overflow:auto` boxes are ignored by Outlook classic and Gmail. Use `MaxRowsInBody` if an owner has hundreds of files. The log warns when an email is over about 100 KB.
+- **The CSV attachment** is UTF-8 with BOM. Values that start with `=`, `+`, `-` or `@` are prefixed with `'` so Excel does not run them as formulas. The Full Path column is left exact.
+- **Importance.** The email is marked High importance.
+
+Research behind the layout:
+
+- [Vulnerability Disclosure or Notification? Best Practices for Reaching Stakeholders at Scale](https://arxiv.org/html/2506.14323v2) recommends short notices with the facts needed to act, a clear way to respond, and details kept out of the opening lines.
+- [You've Got Vulnerability](https://usenix.org/conference/usenixsecurity16/technical-sessions/presentation/li) found that direct notices with the specific details in the message got the most remediation.
+- [Outlook Actionable Messages](https://learn.microsoft.com/en-us/outlook/actionable-messages/) (true in-email buttons) need Exchange Online and Entra ID registration, so `mailto:` buttons are used for now. ServiceNow can embed approvals in Outlook later.
 
 ## Testing
 

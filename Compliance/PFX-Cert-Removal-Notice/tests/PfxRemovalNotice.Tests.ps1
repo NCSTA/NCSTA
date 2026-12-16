@@ -185,16 +185,25 @@ Describe 'New-PfxNoticeHtml' {
         $Html['owner01@example.com'] | Should -Match 'C:\\<wbr>ProgramData\\<wbr>'
     }
 
-    It 'states the reply-by date 14 days out and all three options' {
+    It 'leads with the ask, the reply-by date and the three answers' {
         $text = $Html['owner01@example.com']
-        $text | Should -Match 'Wednesday, December 30, 2026'
-        $text | Should -Match 'Remove the file'
-        $text | Should -Match 'Keep the file'
-        $text | Should -Match 'Not sure'
+        $text | Should -Match 'ACTION REQUIRED BY WEDNESDAY, DECEMBER 30, 2026'
+        $text | Should -Match 'Remove 10 certificate files from 2 servers'
+        $text | Should -Match 'A - Files removed'
+        $text | Should -Match 'B - Keep: an app needs them'
+        $text | Should -Match 'C - Not sure'
         $text | Should -Match 'Acceptable Business Risk Justification'
-        $text | Should -Match 'Our team will not delete these files'
-        $text | Should -Match 'only if you are <strong>sure</strong>'
-        $text | Should -Match 'Reply with C by Wednesday, December 30, 2026'
+        $text | Should -Match 'We will not delete anything for you'
+        $text.IndexOf('A - Files removed') | Should -BeLessThan $text.IndexOf('CERT_<wbr>001')
+    }
+
+    It 'has a pre-filled mailto reply link per answer, addressed to ReplyTo' {
+        $text = $Html['owner01@example.com']
+        $links = @([regex]::Matches($text, 'href="(mailto:[^"]+)"') | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
+        $links.Count | Should -Be 3
+        foreach ($link in $links) { $link | Should -BeLike 'mailto:windows-gpo-team@example.com?subject=PFX-RESPONSE*' }
+        [System.Uri]::UnescapeDataString($links[1]) | Should -Match 'Application name:'
+        [System.Uri]::UnescapeDataString($links[0]) | Should -Match 'Servers: SERVER_01, SERVER_02'
     }
 
     It 'shows the STIG per server OS' {
@@ -215,7 +224,7 @@ Describe 'New-PfxNoticeHtml' {
         $g = $Groups | Where-Object { $_.RecipientKey -eq 'owner01@example.com' }
         $text = New-PfxNoticeHtml -Group $g -Config $limited -ReplyBy $ReplyBy -AttachmentName 'x.csv'
         $text | Should -Match 'Showing the first 3 of 10 files'
-        $text | Should -Not -Match 'CERT_004'
+        $text | Should -Not -Match 'CERT_<wbr>004'
     }
 }
 

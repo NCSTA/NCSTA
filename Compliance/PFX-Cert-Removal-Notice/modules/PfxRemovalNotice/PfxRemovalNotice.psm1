@@ -631,14 +631,79 @@ function New-PfxNoticeSubject {
         [switch]$Test
     )
 
-    $serverWord = 'servers'
-    if ($Group.ServerCount -eq 1) { $serverWord = 'server' }
-    $subject = 'Action required by {0}: certificate files (.pfx/.p12) found on {1} {2}' -f (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Short), $Group.ServerCount, $serverWord
-    if ($Group.ServerCount -eq 1) {
-        $subject = 'Action required by {0}: certificate files (.pfx/.p12) found on {1}' -f (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Short), $Group.Servers[0].Name
-    }
+    $fileWord = 'files'
+    if ($Group.FileCount -eq 1) { $fileWord = 'file' }
+    $target = $Group.Servers[0].Name
+    if ($Group.ServerCount -gt 1) { $target = '{0} servers' -f $Group.ServerCount }
+    $subject = 'Action required by {0}: remove {1} certificate {2} (.pfx/.p12) from {3}' -f (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Short), $Group.FileCount, $fileWord, $target
     if ($Test) { $subject = '[TEST] ' + $subject }
     return $subject
+}
+
+function Get-PfxReplyOption {
+    <#
+    .SYNOPSIS
+        The three answers an owner can give. Used for the reply buttons, the
+        reply subject tag and the attachment's Owner Action column.
+    #>
+    [CmdletBinding()]
+    param()
+
+    return @(
+        [pscustomobject]@{ Letter = 'A'; Button = 'A - Files removed';           Hint = 'I deleted the files. (Only if you are sure no application uses them.)' }
+        [pscustomobject]@{ Letter = 'B'; Button = 'B - Keep: an app needs them'; Hint = 'An application needs them, or they are not certificate files. You will name the application.' }
+        [pscustomobject]@{ Letter = 'C'; Button = 'C - Not sure';                Hint = 'I have not deleted anything and will check with the vendor. We will help with the next step.' }
+    )
+}
+
+function New-PfxReplyLink {
+    <#
+    .SYNOPSIS
+        Builds a mailto: link that opens a pre-filled reply for one option.
+        The subject carries a fixed tag (PFX-RESPONSE yyyy-MM <letter>) so
+        replies can be sorted or parsed later.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ReplyTo,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Group,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Option,
+
+        [Parameter(Mandatory = $true)]
+        [datetime]$Now
+    )
+
+    $month = $Now.ToString('yyyy-MM', [System.Globalization.CultureInfo]::InvariantCulture)
+    $servers = @($Group.Servers | ForEach-Object { $_.Name })
+    $serverText = $servers -join ', '
+    if ($serverText.Length -gt 600) {
+        $serverText = (@($servers | Select-Object -First 20) -join ', ') + (', and {0} more (see the attached CSV)' -f ($servers.Count - 20))
+    }
+
+    $subject = 'PFX-RESPONSE {0} {1}: {2}' -f $month, $Option.Letter, $Group.RecipientKey
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('Answer: ' + $Option.Button)
+    $lines.Add('Servers: ' + $serverText)
+    $lines.Add('Files: ' + $Group.FileCount)
+    if ($Option.Letter -eq 'B') {
+        $lines.Add('')
+        $lines.Add('Application name: ')
+        $lines.Add('Why it needs the files: ')
+    }
+    if ($Option.Letter -eq 'C') {
+        $lines.Add('')
+        $lines.Add('Vendor contacted (yes/no): ')
+    }
+    $lines.Add('')
+    $lines.Add('Notes: ')
+
+    $body = $lines -join "`r`n"
+    return 'mailto:{0}?subject={1}&body={2}' -f $ReplyTo, [System.Uri]::EscapeDataString($subject), [System.Uri]::EscapeDataString($body)
 }
 
 function New-PfxNoticeHtml {
@@ -646,11 +711,14 @@ function New-PfxNoticeHtml {
     .SYNOPSIS
         Builds the Outlook-safe HTML email for one owner group.
     .NOTES
-        Table layout with inline styles only. Colors are limited to the house
-        palette: #007b86 (teal), #f4f4f4 (light gray), #ffffff (white).
-        Files are listed as stacked full-width blocks, not columns, so long
-        paths wrap at the cell edge in Outlook classic (Word engine) and on
-        phones instead of squeezing other columns or being cut off.
+        Layout is "ask first": the headline says what to do, the reply-by
+        date and three one-click reply buttons come next, then the file
+        list, and the background sits in small print at the bottom.
+
+        Table layout with inline styles only, 700px MSO ghost table, spacer
+        rows instead of margins (Outlook classic ignores table margins) and
+        bgcolor on every shaded cell. Colors are limited to the house
+        palette: #007b86, #f4f4f4, #ffffff.
     #>
     [CmdletBinding()]
     param(
@@ -665,7 +733,9 @@ function New-PfxNoticeHtml {
 
         [string]$AttachmentName = '',
 
-        [string[]]$TestRecipients = @()
+        [string[]]$TestRecipients = @(),
+
+        [datetime]$Now = (Get-Date)
     )
 
     $font = "font-family:'Segoe UI',Arial,sans-serif;mso-line-height-rule:exactly;"
@@ -673,21 +743,32 @@ function New-PfxNoticeHtml {
     $teal = '#007b86'
     $gray = '#f4f4f4'
     $white = '#ffffff'
+    $table = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">'
 
     $replyByLong = ConvertTo-PfxHtmlText -Text (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Long)
-    $team = ConvertTo-PfxHtmlText -Text ([string]$Config.TeamName)
     $compliance = ConvertTo-PfxHtmlText -Text ([string]$Config.ComplianceTeamName)
+    $team = ConvertTo-PfxHtmlText -Text ([string]$Config.TeamName)
     $serverWord = 'servers'
     if ($Group.ServerCount -eq 1) { $serverWord = 'server' }
     $fileWord = 'files'
     if ($Group.FileCount -eq 1) { $fileWord = 'file' }
 
-    $sb = New-Object System.Text.StringBuilder
+    $headline = 'Remove {0} certificate {1} from {2} {3}' -f $Group.FileCount, $fileWord, $Group.ServerCount, $serverWord
+    if ($Group.ServerCount -eq 1) {
+        $headline = 'Remove {0} certificate {1} from {2}' -f $Group.FileCount, $fileWord, $Group.Servers[0].Name
+    }
 
+    $stigIds = @($Group.Servers | ForEach-Object {
+            if ($_.Stig.Matched -and -not [string]::IsNullOrWhiteSpace($_.Stig.RuleId)) { $_.Stig.RuleId }
+            elseif ($_.Stig.Matched) { $_.Stig.VulnId }
+        } | Where-Object { $_ } | Sort-Object -Unique)
+    $stigText = 'the Windows Server STIG'
+    if ($stigIds.Count -gt 0) { $stigText = 'STIG ' + ($stigIds -join ', ') }
+
+    $sb = New-Object System.Text.StringBuilder
     function Add-Line([string]$Line) { [void]$sb.AppendLine($Line) }
-    # Outlook classic ignores margin on tables, so vertical gaps are spacer tables.
     function Add-Spacer([int]$Height) {
-        [void]$sb.AppendLine(('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr><td height="{0}" style="height:{0}px;font-size:1px;line-height:{0}px;mso-line-height-rule:exactly;">&nbsp;</td></tr></table>' -f $Height))
+        [void]$sb.AppendLine(('{1}<tr><td height="{0}" style="height:{0}px;font-size:1px;line-height:{0}px;mso-line-height-rule:exactly;">&nbsp;</td></tr></table>' -f $Height, $table))
     }
 
     Add-Line '<!DOCTYPE html>'
@@ -699,158 +780,106 @@ function New-PfxNoticeHtml {
     Add-Line '<meta name="x-apple-disable-message-reformatting" />'
     Add-Line '<meta name="color-scheme" content="light" />'
     Add-Line '<meta name="supported-color-schemes" content="light" />'
-    Add-Line '<title>Certificate files found on your servers</title>'
+    Add-Line ('<title>{0}</title>' -f (ConvertTo-PfxHtmlText -Text $headline))
     Add-Line '<!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript><![endif]-->'
     Add-Line '</head>'
     Add-Line ('<body style="Margin:0;margin:0;padding:0;background-color:{0};word-spacing:normal;">' -f $gray)
-    Add-Line ('<div style="display:none;font-size:1px;line-height:1px;color:{0};max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">Reply by {1}: {2} certificate {3} found on {4} {5}. Choose A, B or C for each file.</div>' -f $gray, $replyByLong, $Group.FileCount, $fileWord, $Group.ServerCount, $serverWord)
+    Add-Line ('<div style="display:none;font-size:1px;line-height:1px;color:{0};max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">Reply by {1}: one click to answer A (removed), B (keep) or C (not sure).</div>' -f $gray, $replyByLong)
     Add-Line ('<center style="width:100%;background-color:{0};">' -f $gray)
-    Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;background-color:{0};"><tr><td align="center" style="padding:24px 12px;">' -f $gray)
+    Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;background-color:{0};"><tr><td align="center" style="padding:20px 10px;">' -f $gray)
     Add-Line '<!--[if mso]><table role="presentation" align="center" width="700" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->'
     Add-Line ('<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:700px;border-collapse:collapse;background-color:{0};">' -f $white)
 
-    # Test banner
     if (@($TestRecipients).Count -gt 0) {
         $realTo = ConvertTo-PfxHtmlText -Text ($Group.Recipients -join '; ')
-        Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:12px 28px;border:3px solid {1};{2}font-size:13px;line-height:18px;"><strong>TEST MESSAGE.</strong> In a real run this email goes to: {3}</td></tr>' -f $gray, $teal, $font, $realTo)
+        Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:10px 24px;border:3px solid {1};{2}font-size:13px;line-height:18px;"><strong>TEST MESSAGE.</strong> In a real run this email goes to: {3}</td></tr>' -f $gray, $teal, $font, $realTo)
     }
 
-    # Header band
-    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:22px 28px;">' -f $teal)
-    Add-Line ('<p style="Margin:0 0 6px 0;margin:0 0 6px 0;{0}font-size:12px;line-height:16px;color:{1};letter-spacing:1px;">WINDOWS SERVER SECURITY COMPLIANCE &#124; ACTION REQUIRED</p>' -f $font, $white)
-    Add-Line ('<h1 style="Margin:0;margin:0;{0}font-size:24px;line-height:30px;color:{1};font-weight:700;">Certificate files found on your {2}</h1>' -f $font, $white, $serverWord)
+    # 1. Headline: what and by when
+    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:20px 24px;">' -f $teal)
+    Add-Line ('<p style="Margin:0 0 6px 0;margin:0 0 6px 0;{0}font-size:12px;line-height:16px;color:{1};letter-spacing:1px;font-weight:700;">ACTION REQUIRED BY {2}</p>' -f $font, $white, (ConvertTo-PfxHtmlText -Text (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Long).ToUpperInvariant()))
+    Add-Line ('<h1 style="Margin:0;margin:0;{0}font-size:22px;line-height:28px;color:{1};font-weight:700;">{2}</h1>' -f $font, $white, (ConvertTo-PfxHtmlText -Text $headline -AllowBreaks))
     Add-Line '</td></tr>'
 
-    # Body
-    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:24px 28px 8px 28px;">' -f $white)
-    Add-Line ('<p style="Margin:0 0 14px 0;margin:0 0 14px 0;{0}font-size:14px;line-height:21px;">Hello,</p>' -f $font)
-    Add-Line ('<p style="Margin:0 0 14px 0;margin:0 0 14px 0;{0}font-size:14px;line-height:21px;">You are listed as the owner of the {1} below. Our monthly security scan found <strong>certificate files (.pfx or .p12)</strong> on {2}. The federal security standard we must follow (the DISA Windows Server STIG, required by CMS) does not allow these files to stay on a server unless an application on that server needs them.</p>' -f $font, $serverWord, $(if ($Group.ServerCount -eq 1) { 'it' } else { 'them' }))
+    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:18px 24px 6px 24px;">' -f $white)
 
-    # Key message callout
-    Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr><td bgcolor="{0}" style="background-color:{0};padding:14px 16px;border-left:6px solid {1};{2}font-size:14px;line-height:21px;">' -f $gray, $teal, $font)
-    Add-Line ('<strong>What we need from you:</strong> reply to this email by <strong>{0}</strong> and tell us which option (A, B or C below) applies to each file.<br /><strong>Our team will not delete these files.</strong> You decide what happens to each one.' -f $replyByLong)
-    Add-Line '</td></tr></table>'
+    # 2. Two-sentence summary
+    Add-Line ('<p style="Margin:0;margin:0;{0}font-size:15px;line-height:22px;">Our monthly scan found certificate files (.pfx or .p12) on {1} you own. They fail <strong>{2}</strong> and must be removed unless an application needs them. <strong>Please reply by {3}.</strong> We will not delete anything for you.</p>' -f $font, $(if ($Group.ServerCount -eq 1) { 'a server' } else { 'servers' }), (ConvertTo-PfxHtmlText -Text $stigText), $replyByLong)
+    Add-Spacer 16
 
-    # Summary tiles
-    $tiles = @(
-        @('Servers', [string]$Group.ServerCount),
-        @('Files found', [string]$Group.FileCount),
-        @('Reply by', (Get-PfxReplyByText -ReplyBy $ReplyBy -Format Short))
-    )
-    Add-Spacer 12
-    Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;background-color:{0};"><tr>' -f $white)
-    foreach ($tile in $tiles) {
-        Add-Line ('<td width="33%" valign="top" bgcolor="{0}" style="width:33%;background-color:{0};padding:10px 12px;border:4px solid {1};{2}">' -f $gray, $white, $font)
-        Add-Line ('<p style="Margin:0 0 6px 0;margin:0 0 6px 0;font-size:12px;line-height:16px;">{0}</p>' -f $tile[0])
-        Add-Line ('<p style="Margin:0;margin:0;font-size:20px;line-height:26px;color:{0};font-weight:700;">{1}</p>' -f $teal, (ConvertTo-PfxHtmlText -Text $tile[1]))
+    # 3. One-click answers
+    Add-Line ('{0}<tr><td bgcolor="{1}" style="background-color:{1};padding:14px 16px 6px 16px;{2}">' -f $table, $gray, $font)
+    Add-Line ('<p style="Margin:0 0 10px 0;margin:0 0 10px 0;font-size:15px;line-height:21px;font-weight:700;color:{0};">Click one answer. A filled-in reply opens. Press Send.</p>' -f $teal)
+    foreach ($option in (Get-PfxReplyOption)) {
+        $link = [System.Net.WebUtility]::HtmlEncode((New-PfxReplyLink -ReplyTo $Config.ReplyTo -Group $Group -Option $option -Now $Now))
+        Add-Line $table
+        Add-Line '<tr>'
+        Add-Line ('<td valign="middle" bgcolor="{0}" style="background-color:{0};padding:0;">' -f $teal)
+        Add-Line ('<a href="{0}" style="display:block;padding:10px 14px;{1}font-size:15px;line-height:20px;font-weight:700;color:{2};text-decoration:none;">{3}<br /><span style="font-size:12px;line-height:17px;font-weight:400;color:{2};">{4}</span></a>' -f $link, $font, $white, (ConvertTo-PfxHtmlText -Text $option.Button), (ConvertTo-PfxHtmlText -Text $option.Hint))
         Add-Line '</td>'
-    }
-    Add-Line '</tr></table>'
-
-    # Options
-    Add-Line ('<h2 style="Margin:22px 0 4px 0;margin:22px 0 4px 0;{0}font-size:18px;line-height:24px;color:{1};">Choose one option for each file</h2>' -f $font, $teal)
-    Add-Line ('<p style="Margin:0 0 10px 0;margin:0 0 10px 0;{0}font-size:13px;line-height:19px;">If you are not sure, choose C. Do not guess.</p>' -f $font)
-
-    $options = @(
-        @('A', 'Remove the file',
-            'Choose A only if you are <strong>sure</strong> no application on this server uses the file. If an application reads the file from its folder, deleting it can break that application. Delete the file, then reply with <strong>A</strong>.',
-            'Deleting the .pfx or .p12 file does not uninstall a certificate that is already installed in the Windows certificate store.'),
-        @('B', 'Keep the file: an application needs it, or it is not a certificate file',
-            ('An application on this server needs the file to run, <strong>or</strong> the file is not a certificate installation file. Do not delete it. Reply with <strong>B</strong>, the <strong>application name</strong> and <strong>why it is needed</strong>. We will work with {0} on the documentation required for audit.' -f $compliance),
-            ''),
-        @('C', 'Not sure',
-            ('Do not delete the file. <strong>Reply with C by {0}.</strong> Ask the application vendor whether the file is needed, then send us A or B when you know.' -f $replyByLong),
-            ('If you cannot confirm with the vendor, the file needs an <strong>ABRJ (Acceptable Business Risk Justification)</strong> through {0}, and we will help you start it.' -f $compliance))
-    )
-    foreach ($option in $options) {
-        Add-Line '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr>'
-        Add-Line ('<td width="56" valign="top" align="center" bgcolor="{0}" style="width:56px;background-color:{0};padding:14px 0;{1}font-size:26px;line-height:30px;font-weight:700;color:{2};">{3}</td>' -f $teal, $font, $white, $option[0])
-        Add-Line ('<td valign="top" bgcolor="{0}" style="background-color:{0};padding:12px 16px;{1}font-size:14px;line-height:21px;">' -f $gray, $font)
-        Add-Line ('<p style="Margin:0 0 4px 0;margin:0 0 4px 0;font-size:15px;line-height:21px;font-weight:700;color:{0};">{1}</p>' -f $teal, $option[1])
-        Add-Line ('<p style="Margin:0;margin:0;font-size:14px;line-height:21px;">{0}</p>' -f $option[2])
-        if ($option[3] -ne '') {
-            Add-Line ('<p style="Margin:8px 0 0 0;margin:8px 0 0 0;font-size:13px;line-height:19px;"><strong>Note:</strong> {0}</p>' -f $option[3])
-        }
-        Add-Line '</td></tr></table>'
+        Add-Line '</tr></table>'
         Add-Spacer 8
     }
-
-    # How to reply
-    Add-Line ('<h2 style="Margin:22px 0 8px 0;margin:22px 0 8px 0;{0}font-size:18px;line-height:24px;color:{1};">How to reply</h2>' -f $font, $teal)
-    Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr><td bgcolor="{0}" style="background-color:{0};padding:12px 16px;border-left:6px solid {1};{2}font-size:14px;line-height:21px;">' -f $gray, $teal, $font)
-    Add-Line '<strong>Same answer for every file:</strong> reply with that letter, for example <em>&quot;A - all files removed&quot;</em>. For B, also give the application name and why it is needed.<br />'
+    $mixed = 'Different answer for different files? Reply with the letter for each file.'
     if (-not [string]::IsNullOrWhiteSpace($AttachmentName)) {
-        Add-Line ('<strong>Different answers:</strong> open the attached file <strong>{0}</strong>, fill in the <strong>Owner Action</strong> column with A, B or C for each file (and the application name for B), then attach it to your reply.' -f (ConvertTo-PfxHtmlText -Text $AttachmentName))
+        $mixed = 'Different answer for different files? Fill in the <strong>Owner Action</strong> column in the attached <strong>{0}</strong> and reply with it.' -f (ConvertTo-PfxHtmlText -Text $AttachmentName)
     }
-    else {
-        Add-Line '<strong>Different answers:</strong> list each server and file name with its letter in your reply.'
-    }
+    Add-Line ('<p style="Margin:0 0 8px 0;margin:0 0 8px 0;font-size:13px;line-height:18px;">{0} Buttons not working? Just reply with A, B or C.</p>' -f $mixed)
     Add-Line '</td></tr></table>'
+    Add-Spacer 18
 
-    # Findings
-    Add-Line ('<h2 style="Margin:26px 0 4px 0;margin:26px 0 4px 0;{0}font-size:18px;line-height:24px;color:{1};">Files found</h2>' -f $font, $teal)
-    $listNote = 'Every file found is listed below.'
-    if (-not [string]::IsNullOrWhiteSpace($AttachmentName)) {
-        $listNote = 'Every file found is listed below and in the attached file {0}, which has the exact full paths for copy and paste.' -f (ConvertTo-PfxHtmlText -Text $AttachmentName)
-    }
+    # 4. Files
     $limit = 0
     [void][int]::TryParse([string]$Config.MaxRowsInBody, [ref]$limit)
+    Add-Line ('<p style="Margin:0 0 8px 0;margin:0 0 8px 0;{0}font-size:16px;line-height:22px;font-weight:700;color:{1};">Files found ({2})</p>' -f $font, $teal, $Group.FileCount)
     if ($limit -gt 0 -and $Group.FileCount -gt $limit) {
-        $listNote = 'Showing the first {0} of {1} files. All {1} are in the attached file {2}.' -f $limit, $Group.FileCount, (ConvertTo-PfxHtmlText -Text $AttachmentName)
+        Add-Line ('<p style="Margin:0 0 8px 0;margin:0 0 8px 0;{0}font-size:13px;line-height:18px;">Showing the first {1} of {2} files. All {2} are in the attached {3}.</p>' -f $font, $limit, $Group.FileCount, (ConvertTo-PfxHtmlText -Text $AttachmentName))
     }
-    Add-Line ('<p style="Margin:0 0 12px 0;margin:0 0 12px 0;{0}font-size:13px;line-height:19px;">{1}</p>' -f $font, $listNote)
 
     $shown = 0
-    $fileNumber = 0
     foreach ($server in $Group.Servers) {
         if ($limit -gt 0 -and $shown -ge $limit) { break }
         $serverFiles = @($server.Files)
-        $countText = '{0} file' -f $serverFiles.Count
-        if ($serverFiles.Count -ne 1) { $countText += 's' }
-
-        Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr><td bgcolor="{0}" style="background-color:{0};padding:10px 14px;{1}font-size:12px;line-height:18px;color:{2};">' -f $teal, $font, $white)
-        Add-Line ('<span style="font-size:16px;line-height:22px;font-weight:700;color:{0};">{1}</span><br />' -f $white, (ConvertTo-PfxHtmlText -Text $server.Name -AllowBreaks))
         $meta = New-Object System.Collections.Generic.List[string]
-        if (-not [string]::IsNullOrWhiteSpace($server.Domain)) { $meta.Add('Domain: ' + (ConvertTo-PfxHtmlText -Text $server.Domain -AllowBreaks)) }
-        if (-not [string]::IsNullOrWhiteSpace($server.Caption)) { $meta.Add('OS: ' + (ConvertTo-PfxHtmlText -Text $server.Caption)) }
-        $meta.Add('STIG: <span style="white-space:nowrap;">' + (ConvertTo-PfxHtmlText -Text $server.Stig.Label) + '</span>')
-        $meta.Add($countText)
-        Add-Line ($meta -join ' &nbsp;&#124;&nbsp; ')
-        Add-Line '</td></tr></table>'
-        Add-Spacer 4
+        if (-not [string]::IsNullOrWhiteSpace($server.Caption)) { $meta.Add((ConvertTo-PfxHtmlText -Text ($server.Caption -replace '^Microsoft\s+', ''))) }
+        $meta.Add('STIG <span style="white-space:nowrap;">' + (ConvertTo-PfxHtmlText -Text $server.Stig.Label) + '</span>')
 
+        Add-Line ('{0}<tr><td bgcolor="{1}" style="background-color:{1};padding:8px 12px;{2}font-size:12px;line-height:17px;color:{3};">' -f $table, $teal, $font, $white)
+        $serverName = ConvertTo-PfxHtmlText -Text $server.Name -AllowBreaks
+        if (-not [string]::IsNullOrWhiteSpace($server.Domain)) {
+            $serverName += '<span style="font-weight:400;">.' + (ConvertTo-PfxHtmlText -Text $server.Domain -AllowBreaks) + '</span>'
+        }
+        Add-Line ('<span style="font-size:15px;line-height:21px;font-weight:700;color:{0};">{1}</span><br />{2}' -f $white, $serverName, ($meta -join ' &nbsp;&#124;&nbsp; '))
+        Add-Line '</td></tr></table>'
+
+        Add-Line ('{0}<tr><td bgcolor="{1}" style="background-color:{1};padding:2px 12px;{2}word-break:break-word;overflow-wrap:anywhere;">' -f $table, $gray, $font)
+        $first = $true
         foreach ($file in $serverFiles) {
             if ($limit -gt 0 -and $shown -ge $limit) { break }
             $shown++
-            $fileNumber++
-            Add-Line ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;"><tr><td bgcolor="{0}" style="background-color:{0};padding:10px 14px;{1}font-size:13px;line-height:19px;word-break:break-word;overflow-wrap:anywhere;">' -f $gray, $font)
-            Add-Line ('<span style="font-size:15px;line-height:21px;font-weight:700;">{0}. {1}</span><br />' -f $fileNumber, (ConvertTo-PfxHtmlText -Text $file.FileName -AllowBreaks))
-            Add-Line ('<span style="color:{0};font-weight:700;">Folder:</span> <span style="{1}font-size:13px;line-height:19px;">{2}</span><br />' -f $teal, $mono, (ConvertTo-PfxHtmlText -Text $file.FilePath -AllowBreaks))
-            $modifiedText = $file.ModifiedText
-            if ([string]::IsNullOrWhiteSpace($modifiedText)) { $modifiedText = 'Not reported' }
-            Add-Line ('<span style="color:{0};font-weight:700;">Last modified:</span> {1}' -f $teal, (ConvertTo-PfxHtmlText -Text $modifiedText))
-            Add-Line '</td></tr></table>'
-            Add-Spacer 4
+            $border = 'border-top:1px solid #ffffff;'
+            if ($first) { $border = '' }
+            $first = $false
+            $modified = $file.ModifiedText
+            if ([string]::IsNullOrWhiteSpace($modified)) { $modified = 'not reported' }
+            Add-Line ('<p style="Margin:0;margin:0;padding:7px 0;{0}font-size:12px;line-height:17px;"><span style="font-size:14px;line-height:20px;font-weight:700;">{1}</span> <span style="white-space:nowrap;">&nbsp;modified {2}</span><br /><span style="{3}font-size:12px;line-height:17px;">{4}</span></p>' -f $border, (ConvertTo-PfxHtmlText -Text $file.FileName -AllowBreaks), (ConvertTo-PfxHtmlText -Text $modified), $mono, (ConvertTo-PfxHtmlText -Text ($file.FilePath + '\') -AllowBreaks))
         }
-        Add-Spacer 12
+        Add-Line '</td></tr></table>'
+        Add-Spacer 10
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AttachmentName)) {
+        Add-Line ('<p style="Margin:0 0 16px 0;margin:0 0 16px 0;{0}font-size:12px;line-height:17px;">The attached {1} has the exact full path of every file for copy and paste.</p>' -f $font, (ConvertTo-PfxHtmlText -Text $AttachmentName))
     }
 
-    # Why
-    Add-Line ('<h2 style="Margin:18px 0 8px 0;margin:18px 0 8px 0;{0}font-size:16px;line-height:22px;color:{1};">Why this matters</h2>' -f $font, $teal)
-    Add-Line ('<p style="Margin:0 0 10px 0;margin:0 0 10px 0;{0}font-size:13px;line-height:19px;">A .pfx or .p12 file can hold a certificate <strong>and its private key</strong>. Anyone who copies the file may be able to impersonate the server or the service it runs. Once a certificate is installed, the installation file is usually no longer needed, so the STIG requires it to be removed. The exception is a file that an application on the server needs to run. A file that uses these extensions but is not a certificate installation file must be documented instead of removed.</p>' -f $font)
-
-    # Requirement reference
-    $rules = @($Group.Servers | ForEach-Object {
-            if ($_.Stig.Matched) { '{0}: {1}' -f $_.Stig.OsVersion, $_.Stig.Label }
-            else { 'Other Windows Server versions: the applicable Windows Server STIG' }
-        } | Sort-Object -Unique)
-    Add-Line ('<p style="Margin:0 0 18px 0;margin:0 0 18px 0;{0}font-size:12px;line-height:18px;"><strong>Requirement:</strong> &quot;Windows Server must have software certificate installation files removed.&quot; ({1})</p>' -f $font, (ConvertTo-PfxHtmlText -Text ($rules -join '; ')))
+    # 5. Small print
+    Add-Line ('{0}<tr><td style="border-top:2px solid {1};padding:12px 0 16px 0;{2}font-size:12px;line-height:18px;">' -f $table, $gray, $font)
+    Add-Line '<strong>Before you delete:</strong> deleting a .pfx or .p12 file does not uninstall a certificate already installed in Windows. But if an application loads the file from its folder, deleting it will break that application. If you are not sure, answer C.<br /><br />'
+    Add-Line ('<strong>Why:</strong> these files can hold a certificate and its private key, so a copy can be used to impersonate the server. The STIG rule &quot;Windows Server must have software certificate installation files removed&quot; allows a file to stay only when an application on the server needs it (answer B; we document it with {0}). A file that uses these extensions but is not a certificate is documented instead of removed.<br /><br />' -f $compliance)
+    Add-Line ('<strong>Not sure (C):</strong> ask the application vendor whether the file is needed. If it cannot be confirmed, the file needs an ABRJ (Acceptable Business Risk Justification) through {0}, and we will help you start it.' -f $compliance)
+    Add-Line '</td></tr></table>'
     Add-Line '</td></tr>'
 
-    # Footer
-    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:16px 28px;{1}font-size:13px;line-height:19px;color:{2};">' -f $teal, $font, $white)
-    Add-Line ('Questions? Reply to this email and the {0} will help.<br /><span style="font-size:11px;line-height:16px;">This notice was generated from the monthly SCCM certificate file scan.</span>' -f $team)
-    Add-Line '</td></tr>'
+    Add-Line ('<tr><td bgcolor="{0}" style="background-color:{0};padding:12px 24px;{1}font-size:12px;line-height:18px;color:{2};">Questions? Reply to this email. {3}</td></tr>' -f $teal, $font, $white, $team)
 
     Add-Line '</table>'
     Add-Line '<!--[if mso]></td></tr></table><![endif]-->'
@@ -1232,7 +1261,7 @@ function Invoke-PfxRemovalNotice {
             }
 
             $subject = New-PfxNoticeSubject -Group $group -ReplyBy $replyBy -Test:$isTest
-            $html = New-PfxNoticeHtml -Group $group -Config $settings -ReplyBy $replyBy -AttachmentName $attachmentName -TestRecipients $testBanner
+            $html = New-PfxNoticeHtml -Group $group -Config $settings -ReplyBy $replyBy -AttachmentName $attachmentName -TestRecipients $testBanner -Now $Now
             $csv = ConvertTo-PfxAttachmentCsv -Group $group
 
             $baseName = '{0:D3}_{1}' -f $index, (($group.Recipients[0]) -replace '[^A-Za-z0-9@\.\-_]', '_')
@@ -1322,6 +1351,8 @@ Export-ModuleMember -Function @(
     'Group-PfxFindingByOwner',
     'ConvertTo-PfxHtmlText',
     'New-PfxNoticeSubject',
+    'Get-PfxReplyOption',
+    'New-PfxReplyLink',
     'New-PfxNoticeHtml',
     'ConvertTo-PfxAttachmentCsv',
     'New-PfxMailMessage',
