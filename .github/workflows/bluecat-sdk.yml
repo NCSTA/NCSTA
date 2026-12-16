@@ -1,0 +1,23 @@
+name: BlueCat SDK
+on:
+  push:
+    paths: ['DNS/BlueCat-DNS-Manager/BlueCat.Sdk/**', '.github/workflows/bluecat-sdk.yml']
+  pull_request:
+    paths: ['DNS/BlueCat-DNS-Manager/BlueCat.Sdk/**', '.github/workflows/bluecat-sdk.yml']
+permissions:
+  contents: read
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: DNS/BlueCat-DNS-Manager/BlueCat.Sdk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build tests/BlueCat.Sdk.Tests -c Release
+      - run: dotnet run --project tests/BlueCat.Sdk.Tests -c Release --no-build
