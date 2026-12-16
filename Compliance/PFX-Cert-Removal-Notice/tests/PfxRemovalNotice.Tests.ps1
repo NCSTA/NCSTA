@@ -191,13 +191,12 @@ Describe 'New-PfxNoticeHtml' {
         $text = $Html['owner01@example.com']
         $text | Should -Match 'COMPLIANCE FINDING'
         $text | Should -Match 'Dec 30, 2026'
-        $text | Should -Match 'Please reply to this email by Wednesday, December 30, 2026'
-        $text | Should -Match 'We will not delete anything for you'
-        $text | Should -Match 'Reply with the application name'
+        $text | Should -Match 'Remove the files below by Wednesday, December 30, 2026'
+        $text | Should -Match 'Submit an ABRJ'
         $text | Should -Match 'Acceptable Business Risk Justification'
         $text | Should -Match 'CAT II'
         $text | Should -Not -Match 'mailto:'
-        $text.IndexOf('Please reply to this email') | Should -BeLessThan $text.IndexOf('CERT_<wbr>001')
+        $text.IndexOf('Remove the files below') | Should -BeLessThan $text.IndexOf('CERT_<wbr>001')
     }
 
     It 'shows files in a File name / Folder / Modified table' {

@@ -833,12 +833,11 @@ function New-PfxNoticeHtml {
     Add-Spacer 16
 
     # 3. What to do
-    Add-Text ('<strong>Please reply to this email by {0}.</strong> We will not delete anything for you.' -f $replyByLong) ('font-size:14px;line-height:21px;color:{0};' -f $s.Ink)
+    Add-Text ('<strong>Remove the files below by {0}, then reply to this email to confirm.</strong>' -f $replyByLong) ('font-size:14px;line-height:21px;color:{0};' -f $s.Ink)
     Add-Spacer 8
     $todo = @(
-        '<strong>Not needed?</strong> Delete the files and reply to let us know.',
-        '<strong>An application needs them?</strong> Do not delete them. Reply with the application name.',
-        '<strong>Not sure, or have questions?</strong> Do not delete anything. Just reply and we will help.'
+        ('<strong>Required by an application?</strong> Do not delete it. Submit an ABRJ (Acceptable Business Risk Justification) through {0} by the same date.' -f $compliance),
+        '<strong>Questions?</strong> Reply to this email.'
     )
     Add-Line $table
     foreach ($item in $todo) {
@@ -904,9 +903,7 @@ function New-PfxNoticeHtml {
         $attachmentText = ' The attached {0} lists every file with its exact full path.' -f (ConvertTo-PfxHtmlText -Text $AttachmentName)
     }
     Add-Line ('<p style="Margin:0;margin:0;padding-top:12px;border-top:1px solid {0};{1}font-size:11px;line-height:16px;color:{2};">' -f $s.Rule, $font, $s.Muted)
-    Add-Line '<strong>Before deleting:</strong> removing a .pfx or .p12 file does not uninstall a certificate already installed in Windows, but an application that loads the file from disk will break. If you are not sure, ask us first.'
-    Add-Line ('<strong>Why:</strong> these files can contain a private key, so a copy can be used to impersonate the server. The STIG allows a file to stay only when an application on the server needs it; we document that with {0}. A file that uses these extensions but is not a certificate is documented instead of removed.' -f $compliance)
-    Add-Line ('<strong>If the vendor cannot confirm:</strong> the file needs an ABRJ (Acceptable Business Risk Justification) through {0}, and we will help you start it.{1}' -f $compliance, $attachmentText)
+    Add-Line ('<strong>Why:</strong> .pfx and .p12 files can contain private keys. The STIG requires them to be removed unless an application requires them.{0}' -f $attachmentText)
     Add-Line '</p>'
 
     Add-Line '</td></tr>'

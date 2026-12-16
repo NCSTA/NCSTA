@@ -8,8 +8,8 @@ This project turns the SCCM export into one clear, Outlook-safe HTML email per s
 
 - groups all of that owner's servers and files, so an owner or distro gets one email instead of one per server
 - names the STIG rule that applies to each server's OS
-- tells the owner in three lines what to do: delete files that aren't needed, name the application for files that are, or reply with questions
-- states that our team will not delete the files and asks for a reply within 14 days
+- tells the owner to remove the files, or submit an ABRJ if an application requires them
+- sets a reply-by date 14 days out
 - attaches a CSV of the owner's files, with blank Owner Response, Application Name and Notes columns, that the owner can fill in and send back
 
 Server owners come from the CSV for now (pulled by hand from ServiceNow). The ServiceNow CMDB API and a System Center Orchestrator runbook are planned for later. See [Roadmap](#roadmap).
@@ -149,9 +149,9 @@ The email uses an "alert card" style, modeled on security-finding notifications,
 
 1. **Finding header:** an amber stripe and the label "COMPLIANCE FINDING - ACTION REQUIRED", the title, and the STIG rule with the IDs for the owner's servers.
 2. **Summary strip:** Due, Servers, Files and Severity (`Severity` setting, default `CAT II`).
-3. **What to do**, in three lines: not needed, delete and reply; an application needs them, reply with its name; not sure or questions, just reply. Owners reply to the email directly; there are no answer buttons, because most will have questions.
+3. **The ask:** "Remove the files below by <date>, then reply to this email to confirm." If an application requires a file, the owner must not delete it and must submit an ABRJ (Acceptable Business Risk Justification) through Compliance by the same date. Questions go to a reply.
 4. **Affected files table:** File name, Folder and Modified columns, with a shaded row per server (name, OS, STIG, file count) and alternating row shading.
-5. **Small print:** the deletion warning, why the rule exists, and the ABRJ path.
+5. **Small print:** one line on why (private keys; the STIG exception) and a pointer to the attached CSV.
 
 Colors and fonts are defined in one place, `Get-PfxNoticeStyle`. A test checks that the HTML uses no other colors.
 
