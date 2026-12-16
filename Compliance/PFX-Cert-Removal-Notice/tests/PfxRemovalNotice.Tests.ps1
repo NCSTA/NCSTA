@@ -164,10 +164,12 @@ Describe 'New-PfxNoticeHtml' {
         }
     }
 
-    It 'uses only the house colors' {
+    It 'uses only the colors defined in Get-PfxNoticeStyle' {
+        $style = Get-PfxNoticeStyle
+        $allowed = @($style.Values | Where-Object { $_ -match '^#[0-9a-fA-F]{6}$' } | ForEach-Object { $_.ToLowerInvariant() }) + '#ffffff'
         foreach ($text in $Html.Values) {
             $colors = @([regex]::Matches($text, '#[0-9a-fA-F]{6}\b') | ForEach-Object { $_.Value.ToLowerInvariant() } | Sort-Object -Unique)
-            foreach ($c in $colors) { $c | Should -BeIn @('#007b86', '#f4f4f4', '#ffffff') }
+            foreach ($c in $colors) { $c | Should -BeIn $allowed }
         }
     }
 
@@ -185,25 +187,24 @@ Describe 'New-PfxNoticeHtml' {
         $Html['owner01@example.com'] | Should -Match 'C:\\<wbr>ProgramData\\<wbr>'
     }
 
-    It 'leads with the ask, the reply-by date and the three answers' {
+    It 'leads with the finding, the due date and a plain reply ask' {
         $text = $Html['owner01@example.com']
-        $text | Should -Match 'ACTION REQUIRED BY WEDNESDAY, DECEMBER 30, 2026'
-        $text | Should -Match 'Remove 10 certificate files from 2 servers'
-        $text | Should -Match 'A - Files removed'
-        $text | Should -Match 'B - Keep: an app needs them'
-        $text | Should -Match 'C - Not sure'
-        $text | Should -Match 'Acceptable Business Risk Justification'
+        $text | Should -Match 'COMPLIANCE FINDING'
+        $text | Should -Match 'Dec 30, 2026'
+        $text | Should -Match 'Please reply to this email by Wednesday, December 30, 2026'
         $text | Should -Match 'We will not delete anything for you'
-        $text.IndexOf('A - Files removed') | Should -BeLessThan $text.IndexOf('CERT_<wbr>001')
+        $text | Should -Match 'Reply with the application name'
+        $text | Should -Match 'Acceptable Business Risk Justification'
+        $text | Should -Match 'CAT II'
+        $text | Should -Not -Match 'mailto:'
+        $text.IndexOf('Please reply to this email') | Should -BeLessThan $text.IndexOf('CERT_<wbr>001')
     }
 
-    It 'has a pre-filled mailto reply link per answer, addressed to ReplyTo' {
+    It 'shows files in a File name / Folder / Modified table' {
         $text = $Html['owner01@example.com']
-        $links = @([regex]::Matches($text, 'href="(mailto:[^"]+)"') | ForEach-Object { [System.Net.WebUtility]::HtmlDecode($_.Groups[1].Value) })
-        $links.Count | Should -Be 3
-        foreach ($link in $links) { $link | Should -BeLike 'mailto:windows-gpo-team@example.com?subject=PFX-RESPONSE*' }
-        [System.Uri]::UnescapeDataString($links[1]) | Should -Match 'Application name:'
-        [System.Uri]::UnescapeDataString($links[0]) | Should -Match 'Servers: SERVER_01, SERVER_02'
+        $text | Should -Match '>File name</td><td [^>]*>Folder</td><td [^>]*>Modified</td>'
+        $text | Should -Match ([regex]::Escape('Install\<wbr>3.32.20.100\<wbr>Certificates'))
+        $text | Should -Not -Match '3\.<wbr>32'
     }
 
     It 'shows the STIG per server OS' {
@@ -223,7 +224,7 @@ Describe 'New-PfxNoticeHtml' {
         $limited.MaxRowsInBody = 3
         $g = $Groups | Where-Object { $_.RecipientKey -eq 'owner01@example.com' }
         $text = New-PfxNoticeHtml -Group $g -Config $limited -ReplyBy $ReplyBy -AttachmentName 'x.csv'
-        $text | Should -Match 'Showing the first 3 of 10 files'
+        $text | Should -Match 'FIRST 3 OF 10'
         $text | Should -Not -Match 'CERT_<wbr>004'
     }
 }
@@ -236,8 +237,8 @@ Describe 'ConvertTo-PfxAttachmentCsv' {
     It 'has the reply columns and no #TYPE line' {
         $csv = ConvertTo-PfxAttachmentCsv -Group $Groups[0]
         $csv | Should -Not -Match '#TYPE'
-        $csv | Should -Match 'Owner Action \(A, B or C\)'
-        $csv | Should -Match 'Application Name \(for B\)'
+        $csv | Should -Match 'Owner Response'
+        $csv | Should -Match 'Application Name'
     }
 
     It 'round-trips the exact full path' {

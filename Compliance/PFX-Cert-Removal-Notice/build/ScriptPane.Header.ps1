@@ -55,6 +55,7 @@ $PfxNoticeSettings = @{
     TeamName            = 'Windows GPO Team'
     ComplianceTeamName  = 'the Compliance team'
     ResponseDays        = 14
+    Severity            = 'CAT II'  # Shown in the summary strip
     MaxRowsInBody       = 0         # 0 = list every file in the email body
 }
 

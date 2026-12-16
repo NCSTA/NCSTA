@@ -8,9 +8,9 @@ This project turns the SCCM export into one clear, Outlook-safe HTML email per s
 
 - groups all of that owner's servers and files, so an owner or distro gets one email instead of one per server
 - names the STIG rule that applies to each server's OS
-- gives the owner exactly three choices for each file (A remove, B keep because it is needed, C not sure)
+- tells the owner in three lines what to do: delete files that aren't needed, name the application for files that are, or reply with questions
 - states that our team will not delete the files and asks for a reply within 14 days
-- attaches a CSV of the owner's files, with blank Owner Action, Application Name and Notes columns, that the owner can fill in and send back
+- attaches a CSV of the owner's files, with blank Owner Response, Application Name and Notes columns, that the owner can fill in and send back
 
 Server owners come from the CSV for now (pulled by hand from ServiceNow). The ServiceNow CMDB API and a System Center Orchestrator runbook are planned for later. See [Roadmap](#roadmap).
 
@@ -145,24 +145,24 @@ $result
 
 ## Email Design
 
-The email is written for a busy engineer who will read the first few lines and nothing else:
+The email uses an "alert card" style, modeled on security-finding notifications, so a busy engineer gets the point from the top of the card:
 
-1. **Headline:** the action and the deadline, for example "ACTION REQUIRED BY WEDNESDAY, DECEMBER 30, 2026 / Remove 10 certificate files from 2 servers".
-2. **Two sentences:** what was found, which STIG it fails, the reply-by date, and that we will not delete anything for them.
-3. **Three one-click answers:** A Files removed, B Keep: an app needs them, C Not sure. Each is a `mailto:` link to `ReplyTo` that opens a pre-filled reply. The subject is tagged `PFX-RESPONSE yyyy-MM <letter>: <owner>` so replies can be sorted with an Outlook rule now and parsed later. For a mix of answers, owners fill in the Owner Action column of the attached CSV. Plain "reply with A, B or C" always works as a fallback.
-4. **Files found:** a compact list grouped by server (name, OS, STIG), one line per file with its folder below.
-5. **Small print:** the deletion warning, the STIG reason and the ABRJ path for C.
+1. **Finding header:** an amber stripe and the label "COMPLIANCE FINDING - ACTION REQUIRED", the title, and the STIG rule with the IDs for the owner's servers.
+2. **Summary strip:** Due, Servers, Files and Severity (`Severity` setting, default `CAT II`).
+3. **What to do**, in three lines: not needed, delete and reply; an application needs them, reply with its name; not sure or questions, just reply. Owners reply to the email directly; there are no answer buttons, because most will have questions.
+4. **Affected files table:** File name, Folder and Modified columns, with a shaded row per server (name, OS, STIG, file count) and alternating row shading.
+5. **Small print:** the deletion warning, why the rule exists, and the ABRJ path.
+
+Colors and fonts are defined in one place, `Get-PfxNoticeStyle`. A test checks that the HTML uses no other colors.
 
 Layout rules:
 
-- **Table-based layout with inline styles.** The same approach as [Server-Retirement](../../Tools/Server-Retirement/README.md).
-  - A 700px MSO ghost table, so the email fits the Outlook classic reading pane.
+- **Table-based layout with inline styles.**
+  - A 680px MSO ghost table, so the email fits the Outlook classic reading pane.
   - Vertical gaps are spacer rows, because Outlook classic ignores `margin` on tables.
   - Every shaded cell carries a `bgcolor` attribute.
-  - Colors are only `#007b86`, `#f4f4f4` and `#ffffff`, in Segoe UI.
-- **Buttons** are full-width table cells with a link, which works in Outlook classic without VML and stacks cleanly on phones.
-- **No file table with columns.** Outlook classic ignores `table-layout:fixed`, so long paths would push or squash columns. Long text wraps inside full-width cells instead.
-- **Wrapping long text.** `<wbr>` after `\`, `_`, `-` and `.` gives browsers, Outlook on the web, new Outlook and phones clean wrap points, and it is not copied with the text. Zero-width spaces are never used because they break copy and paste.
+- **File table columns** are sized 34% / 50% / 16%. Long text wraps inside its cell instead of pushing the table wider.
+- **Wrapping long text.** `<wbr>` marks wrap points for browsers, Outlook on the web, new Outlook and phones. Folders wrap only after `\` (so `3.32.20.100` stays whole). File names wrap after `\`, `_`, `-` and `.`. `<wbr>` is not copied with the text. Zero-width spaces are never used because they break copy and paste.
 - **No scrolling box.** `overflow:auto` boxes are ignored by Outlook classic and Gmail. Use `MaxRowsInBody` if an owner has hundreds of files. The log warns when an email is over about 100 KB.
 - **The CSV attachment** is UTF-8 with BOM. Values that start with `=`, `+`, `-` or `@` are prefixed with `'` so Excel does not run them as formulas. The Full Path column is left exact.
 - **Importance.** The email is marked High importance.
@@ -171,7 +171,7 @@ Research behind the layout:
 
 - [Vulnerability Disclosure or Notification? Best Practices for Reaching Stakeholders at Scale](https://arxiv.org/html/2506.14323v2) recommends short notices with the facts needed to act, a clear way to respond, and details kept out of the opening lines.
 - [You've Got Vulnerability](https://usenix.org/conference/usenixsecurity16/technical-sessions/presentation/li) found that direct notices with the specific details in the message got the most remediation.
-- [Outlook Actionable Messages](https://learn.microsoft.com/en-us/outlook/actionable-messages/) (true in-email buttons) need Exchange Online and Entra ID registration, so `mailto:` buttons are used for now. ServiceNow can embed approvals in Outlook later.
+- Owners reply to the email directly instead of using answer buttons, because most will have questions.
 
 ## Testing
 
@@ -216,4 +216,4 @@ Rendering was checked in headless Chromium at desktop and phone widths. Outlook 
 
 - **ServiceNow CMDB:** look up `Server Owner Email` from the CMDB API instead of the CSV. Add an owner-lookup function that fills `OwnerEmail` before `Group-PfxFindingByOwner`; nothing downstream changes.
 - **System Center Orchestrator / ServiceNow pipeline:** the functions avoid host-only calls and return a flat summary object, and settings are a plain hashtable. Add a parameterized `Start-PfxRemovalNotice.ps1` wrapper that maps `Status` to exit codes `0` (Success), `2` (Warning) and `1` (Failed), and pass the SMTP credential from the Orchestrator credential store.
-- **Reply tracking:** read the returned CSVs to record each owner's A/B/C answers.
+- **Reply tracking:** read the returned CSVs to record each owner's response.
