@@ -1,0 +1,90 @@
+# Runs the real collector against a fake Windows folder and stubbed SCCM
+# classes. Event logs, the registry and installed updates come from this
+# machine, so only the faked parts are asserted. Needs Pester 5.
+BeforeAll {
+    Import-Module "$PSScriptRoot\..\PatchInfo\PatchInfo.psd1" -Force
+    $script:RealWindir = $env:windir
+    $fake = Join-Path $TestDrive 'Windows'
+    foreach ($folder in 'ccmcache\1', 'ccmcache\2', 'ccmcache\3', 'Logs\CBS', 'WinSxS', 'CCM\Logs') { $null = New-Item -ItemType Directory -Force (Join-Path $fake $folder) }
+
+    Set-Content "$fake\ccmcache\1\windows10.0-kb5000001-x64.cab" 'x'
+    Set-Content "$fake\ccmcache\2\windows11.0-kb5000002-x64.msu" 'x'
+    Set-Content "$fake\ccmcache\3\setup.exe" 'x'
+    $old = (Get-Date).AddDays(-60)
+    $folder = Get-Item "$fake\ccmcache\2"; $folder.CreationTime = $old; $folder.LastWriteTime = $old
+    Set-Content "$fake\WinSxS\pending.xml" '<x/>'
+
+    $recent = (Get-Date).AddDays(-1); $stamp = $recent.ToString('yyyy-MM-dd HH:mm:ss'); $oldStamp = $old.ToString('yyyy-MM-dd HH:mm:ss')
+    Set-Content "$fake\Logs\CBS\CBS.log" @(
+        "$oldStamp, Error                 CBS    Too old to report [HRESULT = 0x80073712]"
+        "$stamp, Info                  CBS    Failed to OpenPackage using worker session [HRESULT = 0x800f0805]"
+        "$stamp, Info                  CBS    Failed to execute installer 12 [HRESULT = 0x800f0922 - CBS_E_INSTALLERS_FAILED]"
+        "$stamp, Info                  CBS    Failed to execute installer 13 [HRESULT = 0x800f0922 - CBS_E_INSTALLERS_FAILED]"
+        "$stamp, Error                 CSI    00000001 Corrupt manifest found in the store"
+        "$stamp, Info                  CBS    Appl: detect complete"
+    )
+    $ccm = { param($Text, $Type) '<![LOG[{0}]LOG]!><time="{1}.123+300" date="{2}" component="WUAHandler" context="" type="{3}" thread="1" file="a.cpp:1">' -f $Text, $recent.ToString('HH:mm:ss'), $recent.ToString('MM-dd-yyyy'), $Type }
+    Set-Content "$fake\CCM\Logs\WUAHandler.log" @((& $ccm 'Scan started' 1), (& $ccm "OnSearchComplete - Failed to end search job.`r`nError = 0x80072ee2." 3))
+    Set-Content "$fake\CCM\Logs\Unrelated.log" (& $ccm 'Not a patching log' 3)
+
+    # Functions win over cmdlets, so these stand in for the SCCM client.
+    function Get-Service { [pscustomobject]@{ Name = 'CcmExec'; Status = 'Running'; StartType = 'Automatic' } }
+    function Get-CimInstance {
+        [CmdletBinding()] param([Parameter(Position = 0)]$ClassName, $Namespace, $Property, $Filter)
+        switch ($ClassName) {
+            'CacheConfig' { [pscustomobject]@{ Location = "$env:windir\ccmcache" } }
+            'CCM_SoftwareUpdate' { [pscustomobject]@{ ArticleID = '5000001'; Name = 'Title'; EvaluationState = [uint32]13; ComplianceState = [uint32]0; ErrorCode = [uint32]2278557288; Deadline = Get-Date } }
+            'CCM_UpdateStatus' { [pscustomobject]@{ Article = '5000001'; Status = 'Missing'; Title = 'Title'; ScanTime = Get-Date } }
+            'SMS_Client' { [pscustomobject]@{ ClientVersion = '5.00.9132' } }
+            'CCM_ServiceWindow' { [pscustomobject]@{ Type = 6; StartTime = Get-Date; EndTime = (Get-Date).AddDays(1) }; [pscustomobject]@{ Type = 4; StartTime = (Get-Date).AddDays(2); EndTime = (Get-Date).AddDays(3) } }
+            default { CimCmdlets\Get-CimInstance @PSBoundParameters }
+        }
+    }
+    function Invoke-CimMethod { [pscustomobject]@{ RebootPending = $true; IsHardRebootPending = $false } }
+
+    # Rebuilt from text, as it would be on a remote server.
+    $collector = [scriptblock]::Create((InModuleScope PatchInfo { $script:Collector.ToString() }))
+    try {
+        $env:windir = $fake
+        $script:Data = [System.Management.Automation.PSSerializer]::Deserialize((& $collector 30 @('KB5000009') $false))
+    }
+    finally { $env:windir = $script:RealWindir }
+}
+
+Describe 'Collector' {
+    It 'reads only recent cache folders that contain a KB' {
+        @($Data.Cache).Count | Should -Be 1
+        $Data.Cache[0].KBs | Should -Be 'KB5000001'
+    }
+    It 'reads SCCM state, scan time, reboot flag and the update window' {
+        $Data.Sccm.Deployed[0].KB | Should -Be 'KB5000001'
+        $Data.Sccm.Deployed[0].Code | Should -Be '0x87d00668'
+        $Data.Sccm.Scan[0].Status | Should -Be 'Missing'
+        $Data.Sccm.LastScan | Should -BeOfType [datetime]
+        $Data.Reboot.SccmPending | Should -BeTrue
+        ($Data.Sccm.NextWindow.Start - (Get-Date)).TotalDays | Should -BeGreaterThan 1
+    }
+    It 'finds pending.xml' { $Data.Reboot.PendingXml | Should -BeOfType [datetime] }
+    It 'groups CBS failures and drops noise and old lines' {
+        $cbs = @($Data.LogErrors | Where-Object Source -eq 'CBS.log')
+        $cbs.Count | Should -Be 2
+        ($cbs | Where-Object Code -eq '0x800f0922').Count | Should -Be 2
+        $cbs.Code | Should -Not -Contain '0x800f0805'
+        $cbs.Code | Should -Not -Contain '0x80073712'
+    }
+    It 'reads multi-line errors from patching logs only' {
+        $ccm = @($Data.LogErrors | Where-Object Source -ne 'CBS.log')
+        $ccm.Count | Should -Be 1
+        $ccm[0].Source | Should -Be 'WUAHandler.log'
+        $ccm[0].Code | Should -Be '0x80072ee2'
+    }
+    It 'produces a report end to end' {
+        $report = InModuleScope PatchInfo -Parameters @{ Data = $Data } { param($Data) ConvertTo-PatchReport -ServerName x -Data $Data -Days 30 }
+        ($report.Updates | Where-Object KB -eq 'KB5000001').Status | Should -Be 'Failed'
+        $report | Out-String | Should -Match 'KB5000001'
+    }
+    It 'has no commands that are missing or deprecated on Server 2025' {
+        $source = Get-Content "$PSScriptRoot\..\PatchInfo\PatchInfo.psm1" -Raw
+        $source | Should -Not -Match '(?i)Get-WmiObject|\bwmic\b|Get-EventLog|\bwusa\b|cscript|Invoke-Expression'
+    }
+}

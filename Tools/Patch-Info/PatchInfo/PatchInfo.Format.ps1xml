@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Configuration>
+  <ViewDefinitions>
+    <View>
+      <Name>PatchInfo.Report</Name>
+      <ViewSelectedBy><TypeName>PatchInfo.Report</TypeName></ViewSelectedBy>
+      <CustomControl>
+        <CustomEntries>
+          <CustomEntry>
+            <CustomItem>
+              <ExpressionBinding>
+                <ScriptBlock>&amp; (@(Get-Module PatchInfo)[0]) { param($Report) Format-PatchReport -Report $Report } $_</ScriptBlock>
+              </ExpressionBinding>
+            </CustomItem>
+          </CustomEntry>
+        </CustomEntries>
+      </CustomControl>
+    </View>
+    <View>
+      <Name>PatchInfo.Summary</Name>
+      <ViewSelectedBy><TypeName>PatchInfo.Summary</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Server</Label><Width>28</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Verdict</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Cached</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Failed</Label><Width>6</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Missing</Label><Width>7</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>LastBoot</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Summary</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>ServerName</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Verdict</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>CachedCount</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>FailedCount</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>MissingCount</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.LastBoot) { $_.LastBoot.ToString('yyyy-MM-dd') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Summary</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
+      <Name>PatchInfo.Update</Name>
+      <ViewSelectedBy><TypeName>PatchInfo.Update</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Server</Label><Width>24</Width></TableColumnHeader>
+          <TableColumnHeader><Label>KB</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Status</Label><Width>13</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Cached</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Code</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Evidence</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>ServerName</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>KB</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Status</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.CachedOn) { $_.CachedOn.ToString('yyyy-MM-dd') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>ErrorCode</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Evidence</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+    <View>
+      <Name>PatchInfo.LogError</Name>
+      <ViewSelectedBy><TypeName>PatchInfo.LogError</TypeName></ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>Server</Label><Width>24</Width></TableColumnHeader>
+          <TableColumnHeader><Label>LastSeen</Label><Width>16</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Source</Label><Width>18</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Count</Label><Width>5</Width><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Code</Label><Width>10</Width></TableColumnHeader>
+          <TableColumnHeader><Label>Message</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <Wrap />
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>ServerName</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>$_.LastSeen.ToString('yyyy-MM-dd HH:mm')</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Source</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Count</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Code</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Message</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+  </ViewDefinitions>
+</Configuration>

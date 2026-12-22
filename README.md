@@ -63,6 +63,7 @@ PowerShell tooling and Splunk searches for Windows infrastructure administration
 | Project | Description |
 |---|---|
 | [Archive-Files](Tools/Archive-Files/README.md) | Moves listed files into a mirrored archive tree, with restore scripts |
+| [Patch-Info](Tools/Patch-Info/README.md) | Triage for servers reported as unable to patch |
 | [Retire-Public-Share](Tools/Retire-Public-Share/README.md) | Retires a public share by moving its data to an archive |
 | [Server-Retirement](Tools/Server-Retirement/README.md) | Dependency audit for Windows server retirement |
 
