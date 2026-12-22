@@ -39,6 +39,10 @@ $script:ErrorCatalog = @{
     '0x80240438' = 'Update server endpoint is unreachable', 'Check network and proxy to the software update point.'
     '0x80244022' = 'Update server returned HTTP 503', 'Check the WSUS application pool on the software update point.'
     '0x87d00664' = 'SCCM update handler job was cancelled', 'Re-run the software update deployment evaluation cycle.'
+    '0x8000ffff' = 'E_UNEXPECTED: unexpected failure', 'Use -CbsDetail to see the first error in CBS.log around the failure.'
+    '0x80240034' = 'WU_E_DOWNLOAD_FAILED: the update failed to download', 'Check content on the distribution point and the boundary group.'
+    '0x80240035' = 'WU_E_UPDATE_NOT_PROCESSED: the update was skipped', 'Fix the update that failed in the same run, then retry.'
+    '0x87d00667' = 'No current or future maintenance window can fit the updates', 'Check the maintenance windows in SCCM.'
     '0x87d00692' = 'Group Policy overrides the update server set by SCCM', 'Find the domain GPO that sets the WSUS server and remove or align it. If there is none, rename Registry.pol, restart CcmExec and rescan.'
     '0x87d00668' = 'SCCM still detects the update as needed after installing it', 'Reboot, then run a software update scan.'
 }
@@ -102,6 +106,14 @@ $script:Collector = {
         if ($skip) { [void]$reader.ReadLine() }
         # The comma stops PowerShell enumerating the reader on output.
         , $reader
+    }
+
+    # If servicing got stuck before the requested period, search the event and
+    # CBS logs back to that day, or the original failure stays out of sight.
+    $pendingXml = Get-Item -LiteralPath (Join-Path $env:windir 'WinSxS\pending.xml') -ErrorAction SilentlyContinue
+    $logCutoff = $cutoff
+    if ($pendingXml -and $pendingXml.LastWriteTime -lt $cutoff -and $pendingXml.LastWriteTime -gt $now.AddDays(-180)) {
+        $logCutoff = $pendingXml.LastWriteTime.AddDays(-1)
     }
 
     # --- System -----------------------------------------------------------
@@ -206,7 +218,7 @@ $script:Collector = {
     # --- Install attempts ---------------------------------------------------
     $attempts = @(
         Invoke-Section 'Setup event log' {
-            Get-PatchEvent @{ LogName = 'Setup'; ProviderName = 'Microsoft-Windows-Servicing'; Id = 2, 3, 4; StartTime = $cutoff } | ForEach-Object {
+            Get-PatchEvent @{ LogName = 'Setup'; ProviderName = 'Microsoft-Windows-Servicing'; Id = 2, 3, 4; StartTime = $logCutoff } | ForEach-Object {
                 $data = ([xml]$_.ToXml()).Event.UserData.FirstChild
                 $kb = Get-KB $data.PackageIdentifier
                 # Servicing also logs removal of old staged packages. Only
@@ -222,7 +234,7 @@ $script:Collector = {
             }
         }
         Invoke-Section 'System event log' {
-            Get-PatchEvent @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WindowsUpdateClient'; Id = 19, 20; StartTime = $cutoff } | ForEach-Object {
+            Get-PatchEvent @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WindowsUpdateClient'; Id = 19, 20; StartTime = $logCutoff } | ForEach-Object {
                 $data = @{}
                 foreach ($node in ([xml]$_.ToXml()).Event.EventData.Data) { $data[$node.Name] = $node.'#text' }
                 $kb = Get-KB $data.updateTitle
@@ -241,7 +253,7 @@ $script:Collector = {
             if ($total -gt 0) {
                 foreach ($entry in $searcher.QueryHistory(0, [math]::Min($total, 500))) {
                     $time = ConvertTo-ServerTime ([datetime]::SpecifyKind($entry.Date, 'Utc'))
-                    if ($time -lt $cutoff) { break }
+                    if ($time -lt $logCutoff) { break }
                     $kb = Get-KB $entry.Title
                     # Operation 1 = install. Results: 2 ok, 3 ok with errors, 4 failed, 5 aborted.
                     if ($kb -and $entry.Operation -eq 1 -and $entry.ResultCode -in 2, 3, 4, 5) {
@@ -259,7 +271,7 @@ $script:Collector = {
 
     # Logged at the boot that follows a crash, reset or power loss.
     $crashes = @(Invoke-Section 'Unexpected shutdowns' {
-            Get-PatchEvent @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $cutoff } |
+            Get-PatchEvent @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $logCutoff } |
                 ForEach-Object { ConvertTo-ServerTime $_.TimeCreated }
         })
 
@@ -273,7 +285,6 @@ $script:Collector = {
         $active = (Get-ItemProperty "$names\ActiveComputerName" -ErrorAction Stop).ComputerName
         $next = (Get-ItemProperty "$names\ComputerName" -ErrorAction Stop).ComputerName
         $netlogon = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon' -ErrorAction SilentlyContinue
-        $pendingXml = Get-Item -LiteralPath (Join-Path $env:windir 'WinSxS\pending.xml') -ErrorAction SilentlyContinue
         $pendingSince = if ($pendingXml) { ConvertTo-ServerTime $pendingXml.LastWriteTime } else { $null }
         # CurrentState 96 (0x60) = install pending, 112 (0x70) = installed.
         $waiting = 0
@@ -285,11 +296,10 @@ $script:Collector = {
                     $state = $key.GetValue('CurrentState')
                     if ($state -eq 96) { $waiting++ }
                     # The OS cumulative update, with its build and install date.
-                    if ($state -eq 112 -and $name -match '^Package_for_RollupFix~.*~~(\d+\.\d+)') {
+                    if ($name -match '^Package_for_RollupFix~.*~~(\d+\.\d+)') {
                         $ticks = ([int64]$key.GetValue('InstallTimeHigh') -shl 32) -bor ([int64]$key.GetValue('InstallTimeLow') -band 0xffffffffL)
-                        if ($ticks -gt 0) {
-                            $rollups.Add([pscustomobject]@{ Build = $Matches[1]; InstalledOn = ConvertTo-ServerTime ([datetime]::FromFileTime($ticks)) })
-                        }
+                        $on = if ($ticks -gt 0) { ConvertTo-ServerTime ([datetime]::FromFileTime($ticks)) } else { $null }
+                        $rollups.Add([pscustomobject]@{ Build = $Matches[1]; State = [int]$state; InstalledOn = $on })
                     }
                     $key.Close()
                 }
@@ -310,8 +320,10 @@ $script:Collector = {
     }
 
     if ($null -eq $reboot) { $reboot = $null }
-    $rollup = $rollups | Sort-Object InstalledOn -Descending | Select-Object -First 1
+    $rollup = $rollups | Where-Object { $_.State -eq 112 -and $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
     if ($null -eq $rollup) { $rollup = $null }
+    $newestRollup = $rollups | Sort-Object { [version]$_.Build } -Descending | Select-Object -First 1
+    if ($null -eq $newestRollup) { $newestRollup = $null }
 
     # --- SCCM client --------------------------------------------------------
     $sccm = $null
@@ -353,11 +365,15 @@ $script:Collector = {
         # ignores type 1 for updates as soon as a type 4 window exists.
         $windows = @(Invoke-Section 'Maintenance windows' {
                 $all = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_ServiceWindow -ErrorAction Stop | Where-Object { $_.Type -in 1, 4 })
-                $type = if (@($all | Where-Object Type -eq 4).Count) { 4 } else { 1 }
-                $all | Where-Object { $_.Type -eq $type -and $_.EndTime -gt $now } | Sort-Object StartTime | ForEach-Object {
+                # A date at the end of the 32-bit calendar or an empty window is
+                # a placeholder, not a time at which anything will run.
+                $usable = @($all | Where-Object { $_.StartTime.Year -lt 2037 -and $_.EndTime -gt $_.StartTime })
+                $pool = if ($usable.Count) { $usable } else { $all }
+                $type = if (@($pool | Where-Object Type -eq 4).Count) { 4 } else { 1 }
+                $pool | Where-Object { $_.Type -eq $type -and $_.EndTime -ge $now } | Sort-Object StartTime | ForEach-Object {
                     [pscustomobject]@{
                         Start = ConvertTo-ServerTime $_.StartTime; End = ConvertTo-ServerTime $_.EndTime
-                        Minutes = [int]($_.EndTime - $_.StartTime).TotalMinutes
+                        Minutes = [int]($_.EndTime - $_.StartTime).TotalMinutes; Usable = [bool]$usable.Count
                     }
                 }
             })
@@ -398,12 +414,14 @@ $script:Collector = {
     # --- Logs -----------------------------------------------------------------
     $logErrors = @{}
     Invoke-Section 'CBS log' {
-        $since = $cutoff.ToString('yyyy-MM-dd HH:mm:ss')
+        $since = $logCutoff.ToString('yyyy-MM-dd HH:mm:ss')
         # Codes that show up constantly on healthy servers: invalid package,
         # unknown feature name, and a benign unpack state.
         $noise = '0x800f0805', '0x800f080c', '0x800f0816'
+        # Whatever code an update failed with is worth finding here too.
+        $failCodes = @($attempts | Where-Object Outcome -eq 'Failed' | ForEach-Object Code)
         $all = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Logs\CBS') -Filter 'CBS*' -File -ErrorAction Stop |
-                Where-Object { $_.LastWriteTime -ge $cutoff })
+                Where-Object { $_.LastWriteTime -ge $logCutoff })
         $skipped.Cabs = @($all | Where-Object Extension -eq '.cab').Count
         $files = @($all | Where-Object Extension -eq '.log')
         foreach ($file in $files) {
@@ -417,10 +435,10 @@ $script:Collector = {
                     if ($line.Length -lt 60 -or $line[4] -ne '-' -or [string]::CompareOrdinal($line, 0, $since, 0, 19) -lt 0) { continue }
                     $code = if ($line -match '(?i)\b0x80[0-9a-f]{6}\b') { $Matches[0].ToLower() } else { '' }
                     if ($code -in $noise) { continue }
-                    if (-not $isError -and $code -notmatch '^0x(800f0[89]..|8007371.|80070070|800705b4|80070bc9)$') { continue }
+                    if (-not $isError -and $code -notmatch '^0x(800f0[89]..|8007371.|80070070|800705b4|80070bc9|8000ffff)$' -and $code -notin $failCodes) { continue }
                     $time = [datetime]::MinValue
                     if (-not [datetime]::TryParseExact($line.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture, 'None', [ref]$time)) { continue }
-                    Add-LogError $logErrors 'CBS.log' $time $code ($line.Substring(20) -replace '^\s*\w+\s+', '')
+                    Add-LogError $logErrors 'CBS.log' $time $code ($line.Substring(20) -replace '^\s*\w+\s+(CBS\s+)?', '')
                 }
             }
             finally { $reader.Dispose() }
@@ -448,6 +466,8 @@ $script:Collector = {
                         if (-not [datetime]::TryParseExact($match.Groups['d'].Value + ' ' + $match.Groups['t'].Value, 'M-d-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture, 'None', [ref]$time)) { continue }
                         if ($time -lt $cutoff) { continue }
                         $message = $match.Groups['m'].Value
+                        # Failing to clean up an already removed folder is harmless.
+                        if ($message -match 'DeleteDirectory') { continue }
                         $code = if ($message -match '(?i)\b0x8[0-9a-f]{7}\b') { $Matches[0].ToLower() } else { '' }
                         Add-LogError $logErrors ($file.Name -replace '-\d.*$', '.log') $time $code $message
                     }
@@ -471,6 +491,8 @@ $script:Collector = {
             Services       = $services
             BootFreeMB     = $bootFreeMB
             Rollup         = $rollup
+            NewestRollup   = $newestRollup
+            LogsFrom       = ConvertTo-ServerTime $logCutoff
             Crashes        = $crashes
             Skipped        = [pscustomobject]$skipped
             Cache          = $cache
@@ -484,20 +506,102 @@ $script:Collector = {
         }, 6)
 }
 
+# Second, optional pass: the CBS.log lines around given times. Also runs on the
+# target server. Compressed logs are unpacked to a temporary folder there, which
+# is always removed again.
+$script:CbsCollector = {
+    param([string[]]$Times)
+
+    # Servicing also logs all of these during installs that succeed.
+    $noise = '0x800f0805', '0x800f080c', '0x800f0816', '0x80070490'
+    $harmless = 'CbsTemp|with status: 0x0,|PreviousCurrentBuildNumber|PendingCurrentBuildNumber'
+    $serious = '^0x(800f0[89]..|8007371.|80070070|800705b4|80070bc9|8000ffff)$'
+    $windows = @(foreach ($text in $Times) {
+            $time = [datetime]::ParseExact($text, 's', [cultureinfo]::InvariantCulture)
+            [pscustomobject]@{
+                Time = $time; From = $time.AddMinutes(-45).ToString('yyyy-MM-dd HH:mm:ss'); To = $time.AddMinutes(15).ToString('yyyy-MM-dd HH:mm:ss')
+                Covered = $false; Total = 0; Entries = New-Object System.Collections.Generic.List[object]; Seen = @{}
+            }
+        })
+    $first = ($windows | Sort-Object From | Select-Object -First 1).From
+    $last = ($windows | Sort-Object To | Select-Object -Last 1).To
+    $notes = New-Object System.Collections.Generic.List[string]
+    $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('PatchInfo-' + [guid]::NewGuid())
+    try {
+        # Oldest first. A log is only written to (or compressed) after its last
+        # line, so anything older than the first window cannot contain it.
+        $files = Get-ChildItem -LiteralPath (Join-Path $env:windir 'Logs\CBS') -Filter 'CBS*' -File -ErrorAction Stop |
+            Where-Object { $_.Extension -in '.log', '.cab' -and $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') -ge $first } | Sort-Object LastWriteTime
+        $done = $false
+        foreach ($file in $files) {
+            if ($done) { break }
+            $path = $file.FullName
+            if ($file.Extension -eq '.cab') {
+                # These compress about 20:1, so stay well clear of a full disk.
+                $free = (New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetTempPath()))).AvailableFreeSpace
+                if ($file.Length -gt 100MB -or $free -lt ($file.Length * 30 + 2GB)) { $notes.Add("$($file.Name) was not unpacked: too large for the free disk space"); continue }
+                if (-not (Test-Path -LiteralPath $temp)) { $null = New-Item -ItemType Directory -Path $temp -ErrorAction Stop }
+                $path = Join-Path $temp ($file.BaseName + '.log')
+                $null = & (Join-Path ([Environment]::SystemDirectory) 'expand.exe') $file.FullName $path
+                if (-not (Test-Path -LiteralPath $path)) { $notes.Add("$($file.Name) could not be unpacked"); continue }
+            }
+            $stream = New-Object System.IO.FileStream($path, 'Open', 'Read', 'ReadWrite, Delete')
+            $reader = New-Object System.IO.StreamReader($stream)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if ($line.Length -lt 45 -or $line[4] -ne '-' -or $line[19] -ne ',') { continue }
+                    if ([string]::CompareOrdinal($line, 0, $first, 0, 19) -lt 0) { continue }
+                    if ([string]::CompareOrdinal($line, 0, $last, 0, 19) -gt 0) { $done = $true; break }
+                    foreach ($window in $windows) {
+                        if ([string]::CompareOrdinal($line, 0, $window.From, 0, 19) -lt 0 -or [string]::CompareOrdinal($line, 0, $window.To, 0, 19) -gt 0) { continue }
+                        $window.Covered = $true
+                        $isError = $line.IndexOf(', Error ', [StringComparison]::Ordinal) -eq 19
+                        if (-not $isError -and $line -notmatch '(?i)failed|0x8[0-9a-f]{7}|roll(ing)?\s?back|corrupt') { continue }
+                        if (-not $isError -and $line -match $harmless) { continue }
+                        $code = if ($line -match '(?i)\b0x[8c][0-9a-f]{7}\b') { $Matches[0].ToLower() } else { '' }
+                        if ($code -in $noise) { continue }
+                        $message = ($line.Substring(20) -replace '^\s*\w+\s+(CBS\s+)?' -replace '\s+', ' ').Trim()
+                        $window.Total++
+                        $key = $message -replace '\d+', '#'
+                        if ($window.Seen.ContainsKey($key)) { $window.Seen[$key].Count++; continue }
+                        if ($window.Entries.Count -ge 25) { continue }
+                        $entry = [pscustomobject]@{ Time = $line.Substring(11, 8); Count = 1; Code = $code; IsError = $isError -or $code -match $serious; Message = $message }
+                        $window.Seen[$key] = $entry
+                        $window.Entries.Add($entry)
+                    }
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+    }
+    catch { $notes.Add($_.Exception.Message) }
+    finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    [System.Management.Automation.PSSerializer]::Serialize([pscustomobject]@{
+            Windows = @(foreach ($window in $windows) {
+                    [pscustomobject]@{
+                        Time = $window.Time; From = $window.From; To = $window.To; Covered = $window.Covered; Total = $window.Total; Entries = $window.Entries.ToArray()
+                    }
+                })
+            Notes   = $notes.ToArray()
+        }, 6)
+}
+
 function Get-PatchErrorText {
     param([string]$Code)
 
     if (-not $Code) { return '' }
     if ($script:ErrorCatalog.ContainsKey($Code)) { return $script:ErrorCatalog[$Code][0] }
     $message = ([System.ComponentModel.Win32Exception][Convert]::ToInt32($Code, 16)).Message
-    if ($message -like 'Unknown error*') { 'No description available; look the code up' } else { $message }
+    if ($message -like 'Unknown error*') { 'unknown code' } else { $message }
 }
 
 function Get-PatchErrorAction {
     param([string]$Code)
 
     if ($Code -and $script:ErrorCatalog.ContainsKey($Code)) { $script:ErrorCatalog[$Code][1] }
-    else { 'Look up the code and check CBS.log around the time of the failure.' }
+    else { 'Use -CbsDetail to see the first error in CBS.log around the failure.' }
 }
 
 function Get-UpdateFamily {
@@ -508,6 +612,17 @@ function Get-UpdateFamily {
     if ($Title -match '^(\d{4}-\d{2})\s+(.+?)\s*\(KB\d+\)') {
         [pscustomobject]@{ Month = $Matches[1]; Name = ($Matches[2] -replace '\s*\bPreview\b', '' -replace '\s+', ' ').Trim() }
     }
+}
+
+function Get-UpdateType {
+    param([string]$Title)
+
+    if (-not $Title) { '-' }
+    elseif ($Title -match '\.NET') { '.NET' }
+    elseif ($Title -match 'SQL Server') { 'SQL Server' }
+    elseif ($Title -match 'Servicing Stack') { 'SSU' }
+    elseif ($Title -match 'Cumulative Update|^\d{4}-\d{2} Security Update') { 'Windows CU' }
+    else { 'Other' }
 }
 
 function Resolve-PatchUpdate {
@@ -550,6 +665,18 @@ function Resolve-PatchUpdate {
         elseif ($scanRow -and $scanRow.Status -eq 'Installed' -and ($scanIsNewer -or -not $last -or $last.Outcome -ne 'Failed')) {
             $status = 'Installed'; $evidence = 'SCCM scan reports installed'
         }
+        elseif ($last -and $last.Outcome -eq 'Failed' -and $last.Code -eq '0x80240035') {
+            # Not a failure of its own: Windows Update never got to this one.
+            $status = 'NotProcessed'; $code = $last.Code
+            $culprit = $attempts | Where-Object {
+                $_.Outcome -eq 'Failed' -and $_.KB -ne $id -and $_.Code -ne '0x80240035' -and [math]::Abs(($_.Time - $last.Time).TotalMinutes) -le 30
+            } | Select-Object -Last 1
+            $evidence = "Skipped $($last.Time.ToString('yyyy-MM-dd HH:mm'))" + $(if ($culprit) { " after $($culprit.KB) failed in the same run" })
+        }
+        elseif ($last -and $last.Outcome -eq 'RebootRequired') {
+            # The reboot happened, or this would be PendingReboot above.
+            $status = 'Missing'; $evidence = "Rebooted after the $($last.Time.ToString('yyyy-MM-dd HH:mm')) install, but it never completed"
+        }
         elseif ($last -and $last.Outcome -eq 'Failed') {
             $status = 'Failed'; $code = $last.Code
             $evidence = "$($last.Source) $($last.Time.ToString('yyyy-MM-dd HH:mm')): $(Get-PatchErrorText $code)"
@@ -578,7 +705,8 @@ function Resolve-PatchUpdate {
             elseif ($deployRow -and $deployRow.Deadline -and $deployRow.Deadline -gt $Data.CollectedAt) { "Deployed, not started; deadline $($deployRow.Deadline.ToString('yyyy-MM-dd HH:mm'))" }
             elseif ($deployRow -and $deployRow.Deadline) { "Deployed, not started although the deadline passed $($deployRow.Deadline.ToString('yyyy-MM-dd HH:mm'))" }
             elseif ($deployRow) { 'Deployed by SCCM, not started; no deadline set' }
-            else { 'SCCM scan says it is needed' }
+            elseif ($cacheRows.Count) { 'Needed and cached, but no install was attempted' }
+            else { 'SCCM scan says it is needed; not in the cache' }
         }
         else {
             $status = 'Unverified'; $evidence = 'No install, failure or scan record found'
@@ -587,6 +715,7 @@ function Resolve-PatchUpdate {
         [pscustomobject]@{
             PSTypeName  = 'PatchInfo.Update'
             KB          = $id
+            Type        = Get-UpdateType $titles[$id]
             Status      = $status
             CachedOn    = if ($cacheRows.Count) { $cacheRows[0].CachedOn } else { $null }
             LastAttempt = if ($last) { $last.Time } else { $null }
@@ -602,7 +731,7 @@ function Resolve-PatchUpdate {
     $done = @($rows | Where-Object Status -eq 'Installed' | ForEach-Object KB) + $installedKBs +
         @($scan | Where-Object Status -eq 'Installed' | ForEach-Object KB) + @($attempts | Where-Object Outcome -eq 'Success' | ForEach-Object KB)
     $done = @($done | Sort-Object -Unique | Where-Object { $_ -notin @($rows | Where-Object Status -ne 'Installed' | ForEach-Object KB) })
-    foreach ($row in $rows | Where-Object Status -in 'Failed', 'Missing', 'Unverified') {
+    foreach ($row in $rows | Where-Object Status -in 'Failed', 'NotProcessed', 'Missing', 'Unverified') {
         $family = Get-UpdateFamily $row.Title
         $newer = if ($family) {
             $done | Where-Object {
@@ -636,10 +765,12 @@ function ConvertTo-PatchReport {
     $lastBoot = if ($Data.System) { $Data.System.LastBoot } else { $null }
     $updates = @(Resolve-PatchUpdate -Data $Data -KB $KB)
     $failed = @($updates | Where-Object Status -eq 'Failed')
-    $missing = @($updates | Where-Object Status -in 'Missing', 'InProgress')
+    $missing = @($updates | Where-Object Status -in 'Missing', 'InProgress', 'NotProcessed')
     $pending = @($updates | Where-Object Status -eq 'PendingReboot')
     $unverified = @($updates | Where-Object Status -eq 'Unverified')
     $findings = [System.Collections.Generic.List[object]]::new()
+    # Problems that explain other findings, most fundamental first.
+    $causes = [ordered]@{ Stuck = ''; Space = ''; Store = ''; Client = ''; Window = ''; Reboot = '' }
     $state = @{ Reboot = $false; Stale = $false; Sccm = $false; Fault = $false; Review = $false; Behind = $false }
 
     foreach ($row in $failed) {
@@ -648,30 +779,37 @@ function ConvertTo-PatchReport {
 
     if ($Data.Reboot) {
         $flags = $Data.Reboot
+        $wantsReboot = $flags.CbsRebootPending -or $flags.CbsInProgress
+        $stuck = $flags.PendingXml -and $lastBoot -and $flags.PendingXml -lt $lastBoot
         $reasons = @(
-            if ($flags.CbsRebootPending -or $flags.CbsInProgress) { 'Windows servicing (CBS)' }
+            if ($wantsReboot -and -not $stuck) { 'Windows servicing (CBS)' }
             if ($flags.WuRebootRequired) { 'Windows Update' }
             if ($pending.Count) { 'updates waiting: ' + (@($pending | ForEach-Object KB) -join ', ') }
             if ($flags.ComputerRename) { 'computer rename' }
             if ($flags.DomainJoin) { 'domain join' }
         )
-        if ($flags.CbsPackages -and -not $reasons.Count) {
+        if ($flags.CbsPackages -and -not $reasons.Count -and -not $stuck) {
             $state.Review = $true
             $findings.Add((ConvertTo-PatchFinding WARN "$($flags.CbsPackages) package(s) are still waiting to install, but Windows is not asking for a reboot" 'Reboot once. If the count stays, servicing may be stuck.'))
         }
-        if ($flags.PendingXml -and $lastBoot -and $flags.PendingXml -lt $lastBoot) {
+        if ($stuck) {
             $state.Fault = $true
-            $findings.Add((ConvertTo-PatchFinding FAIL "pending.xml from $($flags.PendingXml.ToString('yyyy-MM-dd HH:mm')) survived the last boot; servicing may be stuck" 'Reboot once more. If it is still there, repair servicing before patching; do not delete the file.'))
+            $since = $flags.PendingXml.ToString('yyyy-MM-dd HH:mm')
+            $origin = $Data.Attempts | Where-Object { $_.KB -notin $script:IgnoredKBs -and [math]::Abs(($_.Time - $flags.PendingXml).TotalHours) -le 2 } |
+                Sort-Object Time | Select-Object -Last 1
+            $causes.Stuck = "Servicing looks stuck since $since" + $(if ($origin) { ", when $($origin.KB) was installing" }) + $(if ($failed.Count) { '; later updates probably fail because of it' })
+            $findings.Add((ConvertTo-PatchFinding FAIL ("pending.xml from $since survived the last boot" + $(if ($wantsReboot) { ', and Windows servicing is asking for another reboot' })) 'Reboot once, then run this again. If pending.xml is still there, repair servicing before patching; do not just delete the file.'))
         }
         if ($reasons.Count) {
             $state.Reboot = $true
+            $causes.Reboot = 'Windows is waiting for a reboot'
             $findings.Add((ConvertTo-PatchFinding WARN "Reboot genuinely required: $($reasons -join '; ')" 'Reboot the server, then run an SCCM software update scan.'))
         }
-        elseif ($flags.SccmPending) {
+        elseif ($flags.SccmPending -and -not $stuck) {
             $state.Stale = $true
             $findings.Add((ConvertTo-PatchFinding WARN 'Only the SCCM client says a reboot is pending; Windows does not' 'Likely a stale flag. Restart the CcmExec service and rescan; reboot if it returns.'))
         }
-        if (@($flags.FileRenames).Count -and -not $reasons.Count) {
+        if (@($flags.FileRenames).Count -and -not $reasons.Count -and -not $stuck) {
             $findings.Add((ConvertTo-PatchFinding INFO "$(@($flags.FileRenames).Count) file rename(s) queued for next boot, e.g. $(@($flags.FileRenames)[0])" 'Common and usually harmless, but some tools report it as a pending reboot.'))
         }
     }
@@ -680,19 +818,34 @@ function ConvertTo-PatchReport {
         $findings.Add((ConvertTo-PatchFinding WARN "Not installed: $(@($missing | ForEach-Object KB) -join ', ')" 'The Evidence column shows what each one is waiting for.'))
 
         # An update only starts if its run time plus 5 minutes fits the window.
-        $windows = @(if ($Data.Sccm) { $Data.Sccm.Windows })
+        $windows = @(if ($Data.Sccm) { $Data.Sccm.Windows | Where-Object Usable })
         $tooLong = @(if ($windows.Count) {
                 $longest = ($windows | Measure-Object Minutes -Maximum).Maximum
                 $Data.Sccm.Deployed | Where-Object { $_.KB -in @($missing | ForEach-Object KB) -and -not $_.IgnoresWindow -and $_.MaxMinutes + 5 -gt $longest }
             })
         if ($tooLong.Count) {
+            $causes.Window = 'The maintenance window is too short for the outstanding updates'
             $names = @($tooLong | ForEach-Object { "$($_.KB) ($($_.MaxMinutes) min)" }) -join ', '
             $findings.Add((ConvertTo-PatchFinding FAIL "Maintenance window is too short: longest is $longest min, but SCCM reserves the maximum run time plus 5 min for $names" 'Extend the window or lower the maximum run time of the update in SCCM.'))
         }
     }
 
+    # SCCM itself reports when no window fits. A placeholder window means the same.
+    $windowError = $Data.LogErrors | Where-Object { $_.Code -eq '0x87d00667' -and ($now - $_.LastSeen).TotalDays -le 7 } | Sort-Object LastSeen -Descending | Select-Object -First 1
+    $allWindows = @(if ($Data.Sccm) { $Data.Sccm.Windows })
+    $placeholder = $allWindows.Count -and -not @($allWindows | Where-Object Usable).Count
+    if (($windowError -or $placeholder) -and -not $causes.Window) {
+        $open = $failed.Count -or $missing.Count
+        $detail = 'SCCM has no usable maintenance window' +
+            $(if ($placeholder) { ": the only one is a placeholder dated $($allWindows[0].Start.ToString('yyyy-MM-dd'))" }) +
+            $(if ($windowError) { "; $($windowError.Source) logged 0x87d00667 x$($windowError.Count), last $($windowError.LastSeen.ToString('yyyy-MM-dd HH:mm'))" })
+        if ($open) { $causes.Window = 'SCCM has no usable maintenance window, so it will not install updates by itself' }
+        $findings.Add((ConvertTo-PatchFinding $(if ($open) { 'WARN' } else { 'INFO' }) $detail 'Ask the SCCM team if this is deliberate (manual patching). If not, add a window that fits the updates.'))
+    }
+
     # Download errors matter only while there is something left to download.
-    $outstanding = $missing.Count -or -not @($Data.Cache).Count
+    # An update that was already attempted has been downloaded too.
+    $outstanding = @($missing | Where-Object { -not $_.CachedOn -and -not $_.LastAttempt }).Count -or -not @($Data.Cache).Count
     $contentError = $Data.LogErrors | Where-Object { $_.Source -in 'CAS.log', 'ContentTransferManager.log', 'DataTransferService.log', 'LocationServices.log' } |
         Sort-Object LastSeen -Descending | Select-Object -First 1
     if ($outstanding -and $contentError -and ($now - $contentError.LastSeen).TotalDays -le 7) {
@@ -701,6 +854,11 @@ function ConvertTo-PatchReport {
     }
 
     # Judged from this server alone, since there is no catalog to compare with.
+    $newest = if ($Data.NewestRollup) { "$($Data.NewestRollup.Build) is " + $(switch ($Data.NewestRollup.State) { 64 { 'staged' } 80 { 'superseded' } 96 { 'install pending' } 101 { 'partially installed' } 112 { 'installed' } default { "in state $_" } }) } else { $null }
+    if (-not $Data.Rollup -and $newest) {
+        $state.Review = $true
+        $findings.Add((ConvertTo-PatchFinding WARN "No Windows cumulative update is registered as fully installed; $newest" 'The last one did not finish cleanly. The age of the last update could not be checked.'))
+    }
     if ($Data.Rollup) {
         $age = [int][math]::Floor(($now - $Data.Rollup.InstalledOn).TotalDays)
         if ($age -gt $script:MaxRollupAgeDays) {
@@ -718,6 +876,7 @@ function ConvertTo-PatchReport {
     }
     if ($null -ne $Data.BootFreeMB -and $Data.BootFreeMB -lt 15) {
         $state.Fault = $true
+        $causes.Space = 'The boot partition is too full for updates'
         $findings.Add((ConvertTo-PatchFinding FAIL "Boot (EFI/System Reserved) partition has only $($Data.BootFreeMB) MB free" 'Updates can fail with 0x800f0922 below about 15 MB. Free up or extend the partition.'))
     }
     if ($unverified.Count) {
@@ -742,10 +901,12 @@ function ConvertTo-PatchReport {
     if ($policy) {
         if ($policy.ProvisioningMode) {
             $state.Sccm = $true
+            $causes.Client = 'The SCCM client is stuck in provisioning mode'
             $findings.Add((ConvertTo-PatchFinding FAIL 'SCCM client is stuck in provisioning mode, so it may not receive policy' 'Run the SMS_Client method SetClientProvisioningMode with false. Changing the registry value alone is not enough.'))
         }
         if ($policy.RegistryPol -eq 'Corrupt') {
             $state.Sccm = $true
+            $causes.Client = 'The local Group Policy file is corrupt, which breaks update scans'
             $findings.Add((ConvertTo-PatchFinding FAIL 'Local Group Policy file Registry.pol is corrupt, which breaks update scans' 'Rename C:\Windows\System32\GroupPolicy\Machine\Registry.pol, restart CcmExec, then rescan.'))
         }
         if (-not $policy.UpdateServer -or -not $policy.UseServer) {
@@ -774,11 +935,12 @@ function ConvertTo-PatchReport {
     }
     if ($Data.ComponentStore -and $Data.ComponentStore -ne 'Healthy') {
         $state.Fault = $true
+        $causes.Store = 'The component store is corrupt'
         $findings.Add((ConvertTo-PatchFinding FAIL "Component store is $($Data.ComponentStore)" $script:RepairAdvice))
     }
     if ($Data.System -and $Data.System.FreeGB -lt 10) {
         $low = $Data.System.FreeGB -lt 5
-        if ($low) { $state.Fault = $true }
+        if ($low) { $state.Fault = $true; $causes.Space = 'The system drive is almost full' }
         $findings.Add((ConvertTo-PatchFinding $(if ($low) { 'FAIL' } else { 'WARN' }) "System drive has $($Data.System.FreeGB) GB free" 'Cumulative updates need several GB. Free up space.'))
     }
     $nothingCached = -not $KB -and -not @($Data.Cache).Count -and 'ccmcache' -notin @($Data.Gaps | ForEach-Object Area)
@@ -806,20 +968,35 @@ function ConvertTo-PatchReport {
     elseif ($state.Review) { 'Review', 'No failure found, but something needs a look' }
     else { 'Healthy', 'No patching problem found on this server' }
 
+    # Moments worth reading CBS.log for, newest first and at least an hour apart.
+    $moments = @(
+        $failed | Where-Object LastAttempt | ForEach-Object LastAttempt
+        if ($Data.Reboot -and $stuck) { $Data.Reboot.PendingXml }
+    )
+    $cbsTimes = [System.Collections.Generic.List[datetime]]::new()
+    foreach ($moment in $moments | Sort-Object -Descending) {
+        if ($cbsTimes.Count -lt 3 -and -not @($cbsTimes | Where-Object { [math]::Abs(($_ - $moment).TotalMinutes) -lt 60 }).Count) { $cbsTimes.Add($moment) }
+    }
+
     [pscustomobject]@{
         PSTypeName   = 'PatchInfo.Report'
         ServerName   = $ServerName
         Verdict      = $verdict
         Summary      = $summary
+        LikelyCause  = @($causes.Values | Where-Object { $_ } | Select-Object -First 2)
         OS           = if ($Data.System) { $Data.System.OS } else { $null }
         Build        = if ($Data.System) { $Data.System.Build } else { $null }
         LastBoot     = $lastBoot
         FreeGB       = if ($Data.System) { $Data.System.FreeGB } else { $null }
         SccmVersion  = if ($Data.Sccm) { $Data.Sccm.Version } else { $null }
         LastScan     = if ($Data.Sccm) { $Data.Sccm.LastScan } else { $null }
-        NextWindow   = if ($Data.Sccm) { $Data.Sccm.Windows | Select-Object -First 1 } else { $null }
+        NextWindow   = if ($Data.Sccm) { $Data.Sccm.Windows | Where-Object Usable | Select-Object -First 1 } else { $null }
+        WindowState  = if ($placeholder) { 'none usable' } else { 'none set' }
         UpdateServer = if ($policy) { $policy.UpdateServer } else { $null }
         LastRollup   = $Data.Rollup
+        NewestRollup = $newest
+        LogsFrom     = $Data.LogsFrom
+        CbsTimes     = $cbsTimes.ToArray()
         Days         = $Days
         CachedCount  = @($updates | Where-Object CachedOn).Count
         FailedCount  = $failed.Count
@@ -845,7 +1022,8 @@ function ConvertTo-UnreachableReport {
     [pscustomobject]@{
         PSTypeName = 'PatchInfo.Report'; ServerName = $ServerName; Verdict = 'Unreachable'
         Summary = if ($denied) { 'Access denied' } else { 'Could not connect' }
-        OS = $null; Build = $null; LastBoot = $null; FreeGB = $null; SccmVersion = $null; LastScan = $null; NextWindow = $null; UpdateServer = $null; LastRollup = $null; Days = $null
+        LikelyCause = @(); OS = $null; Build = $null; LastBoot = $null; FreeGB = $null; SccmVersion = $null; LastScan = $null; NextWindow = $null; WindowState = $null
+        UpdateServer = $null; LastRollup = $null; NewestRollup = $null; LogsFrom = $null; CbsTimes = @(); Days = $null
         CachedCount = $null; FailedCount = $null; MissingCount = $null
         Findings = @(ConvertTo-PatchFinding FAIL $Message $action)
         Updates = @(); RebootFlags = $null; LogErrors = @(); NotChecked = @(); CollectedAt = $null
@@ -868,88 +1046,232 @@ function Split-Text {
     if ($line) { $line }
 }
 
+function Test-CanColor {
+    # Color only when the report goes straight to a console that supports it.
+    # Escape codes must never end up in a file, a variable or a ticket.
+    param([System.Management.Automation.InvocationInfo]$Invocation)
+
+    if ($env:NO_COLOR -or [Console]::IsOutputRedirected -or $Invocation.PipelinePosition -lt $Invocation.PipelineLength) { return $false }
+    if (-not $Host.UI.PSObject.Properties['SupportsVirtualTerminal'] -or -not $Host.UI.SupportsVirtualTerminal) { return $false }
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput([string]$Invocation.Line, [ref]$null, [ref]$null)
+    -not $ast.Find({
+            $args[0] -is [System.Management.Automation.Language.FileRedirectionAst] -or
+            $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)
+}
+
 function Format-PatchReport {
-    # Builds the console view. Plain text so it can be pasted into a ticket.
+    # Builds the console view. Without color it is plain text for tickets.
     param($Report)
 
+    $color = $Report.PSObject.TypeNames -contains 'PatchInfo.Color'
     $width = 100
+    if ($color) {
+        # The formatter counts color codes as text, so leave room for them.
+        $width = [math]::Max(80, [math]::Min(100, $Host.UI.RawUI.WindowSize.Width - 12))
+    }
+    $escape = [char]27
+    $paint = {
+        param([string]$Text, [string]$Level)
+        $number = switch ($Level) { 'FAIL' { 91 } 'WARN' { 93 } 'OK' { 92 } default { 0 } }
+        if ($color -and $number) { "$escape[${number}m$Text$escape[0m" } else { $Text }
+    }
     $out = [System.Collections.Generic.List[string]]::new()
-    $rule = '=' * $width
-    $verdict = $Report.Verdict -creplace '(?<=[a-z])(?=[A-Z])', ' '
-    $out.Add($rule)
-    $out.Add(" $($Report.ServerName)".PadRight($width - $verdict.Length - 1) + $verdict.ToUpper())
+    $section = {
+        param([string]$Title)
+        $out.Add('')
+        $out.Add("-- $Title ".PadRight($width, '-'))
+    }
+
+    $verdict = ($Report.Verdict -creplace '(?<=[a-z])(?=[A-Z])', ' ').ToUpper()
+    $level = switch ($Report.Verdict) { 'Healthy' { 'OK' } { $_ -in 'PatchFailed', 'ServerFault', 'Unreachable' } { 'FAIL' } default { 'WARN' } }
+    $out.Add('=' * $width)
+    $out.Add(" $($Report.ServerName)".PadRight($width - $verdict.Length - 1) + (& $paint $verdict $level))
     $out.Add(" $($Report.Summary)")
-    $out.Add($rule)
+    $out.Add('=' * $width)
+
+    if ($Report.LikelyCause.Count) {
+        $out.Add(' Likely cause')
+        $number = 0
+        foreach ($cause in $Report.LikelyCause) {
+            $number++
+            $prefix = "  $number. "
+            foreach ($line in Split-Text $cause ($width - 5)) { $out.Add($prefix + $line); $prefix = '     ' }
+        }
+        $out.Add('')
+    }
 
     if ($Report.OS) {
         $out.Add(" OS         $($Report.OS) ($($Report.Build))")
         $age = [int][math]::Floor(($Report.CollectedAt - $Report.LastBoot).TotalDays)
         $out.Add(" Last boot  $($Report.LastBoot.ToString('yyyy-MM-dd HH:mm')) ($age days ago)    C: free  $($Report.FreeGB) GB")
-        if ($Report.LastRollup) { $out.Add(" Last CU    $($Report.LastRollup.Build) installed $($Report.LastRollup.InstalledOn.ToString('yyyy-MM-dd HH:mm'))") }
+        if ($Report.LastRollup) {
+            $out.Add(" Last CU    $($Report.LastRollup.Build) installed $($Report.LastRollup.InstalledOn.ToString('yyyy-MM-dd HH:mm'))")
+            if ($Report.NewestRollup -and $Report.NewestRollup -notlike '* installed') { $out.Add("            newest: $($Report.NewestRollup)") }
+        }
+        elseif ($Report.NewestRollup) { $out.Add(" Last CU    none fully installed; $($Report.NewestRollup)") }
+        else { $out.Add(' Last CU    not found') }
     }
     if ($Report.SccmVersion) {
         $scan = if ($Report.LastScan) { $Report.LastScan.ToString('yyyy-MM-dd HH:mm') } else { 'unknown' }
-        $window = if ($Report.NextWindow) { $Report.NextWindow.Start.ToString('yyyy-MM-dd HH:mm') } else { 'none set' }
-        $out.Add(" SCCM       client $($Report.SccmVersion)    last scan $scan    next window $window")
+        $window = if ($Report.NextWindow) { $Report.NextWindow.Start.ToString('yyyy-MM-dd HH:mm') } else { $Report.WindowState }
+        $out.Add(" SCCM       client $($Report.SccmVersion)    last scan $scan")
+        $out.Add(" Window     $window")
     }
 
     if ($Report.Findings.Count) {
-        $out.Add(''); $out.Add(' FINDINGS')
+        & $section 'FINDINGS'
         $rank = @{ FAIL = 0; WARN = 1; INFO = 2 }
+        $separate = $false
         foreach ($finding in $Report.Findings | Sort-Object { $rank[$_.Level] }) {
+            if ($separate) { $out.Add('') }
+            $separate = $true
             $lines = @(Split-Text $finding.Detail ($width - 9))
-            $out.Add("  [$($finding.Level)] $($lines[0])")
+            $out.Add("  $(& $paint "[$($finding.Level)]" $finding.Level) $($lines[0])")
             foreach ($line in $lines | Select-Object -Skip 1) { $out.Add("         $line") }
-            $first = $true
-            foreach ($line in Split-Text $finding.Action ($width - 12)) {
-                $out.Add($(if ($first) { "         -> $line" } else { "            $line" })); $first = $false
-            }
+            $prefix = '         -> '
+            foreach ($line in Split-Text $finding.Action ($width - 12)) { $out.Add($prefix + $line); $prefix = ' ' * 12 }
         }
     }
 
     if ($Report.Updates.Count) {
-        $out.Add(''); $out.Add(" UPDATES (last $($Report.Days) days)")
-        $out.Add(('  {0,-10} {1,-14} {2,-11} {3}' -f 'KB', 'Status', 'Cached', 'Evidence'))
-        $rank = @{ Failed = 0; PendingReboot = 1; Missing = 2; InProgress = 3; Unverified = 4 }
+        $period = "last $($Report.Days) days"
+        if ($Report.LogsFrom -and $Report.LogsFrom -lt $Report.CollectedAt.AddDays(-$Report.Days - 0.5)) { $period += "; logs searched from $($Report.LogsFrom.ToString('yyyy-MM-dd'))" }
+        & $section "UPDATES ($period)"
+        $layout = '  {0,-10} {1,-11} {2,-14} {3,-11} {4}'
+        $out.Add(($layout -f 'KB', 'Type', 'Status', 'Cached', 'Evidence'))
+        $rank = @{ Failed = 0; NotProcessed = 1; PendingReboot = 2; Missing = 3; InProgress = 4; Unverified = 5 }
         $sorted = $Report.Updates | Sort-Object { if ($rank.ContainsKey($_.Status)) { $rank[$_.Status] } else { 9 } }, KB
         foreach ($row in $sorted) {
             $cached = if ($row.CachedOn) { $row.CachedOn.ToString('yyyy-MM-dd') } else { '-' }
-            $lines = @(Split-Text "$($row.ErrorCode) $($row.Evidence)".Trim() ($width - 40))
-            $out.Add(('  {0,-10} {1,-14} {2,-11} {3}' -f $row.KB, $row.Status, $cached, $lines[0]))
-            foreach ($line in $lines | Select-Object -Skip 1) { $out.Add((' ' * 40) + $line) }
+            $lines = @(Split-Text "$($row.ErrorCode) $($row.Evidence)".Trim() ($width - 52))
+            $out.Add(($layout -f $row.KB, $row.Type, $row.Status, $cached, $lines[0]))
+            foreach ($line in $lines | Select-Object -Skip 1) { $out.Add((' ' * 52) + $line) }
         }
     }
 
     if ($Report.RebootFlags) {
         $flags = $Report.RebootFlags
         $mark = { param($Value) if ($null -eq $Value) { 'n/a' } elseif ($Value) { 'YES' } else { 'no' } }
-        $out.Add(''); $out.Add(' REBOOT FLAGS')
-        $out.Add(('  Servicing {0} | Windows Update {1} | SCCM {2} | pending.xml {3} | File renames {4} | Rename/join {5}' -f
-                (& $mark ($flags.CbsRebootPending -or $flags.CbsInProgress)), (& $mark $flags.WuRebootRequired), (& $mark $flags.SccmPending),
-                (& $mark ([bool]$flags.PendingXml)), @($flags.FileRenames).Count, (& $mark ($flags.ComputerRename -or $flags.DomainJoin))))
+        & $section 'REBOOT FLAGS'
+        $out.Add("  Servicing (CBS)   $(& $mark ($flags.CbsRebootPending -or $flags.CbsInProgress))")
+        $out.Add("  Windows Update    $(& $mark $flags.WuRebootRequired)")
+        $out.Add("  SCCM client       $(& $mark $flags.SccmPending)")
+        $out.Add("  pending.xml       $(if ($flags.PendingXml) { "YES, from $($flags.PendingXml.ToString('yyyy-MM-dd HH:mm'))" } else { 'no' })")
+        $out.Add("  Rename or join    $(& $mark ($flags.ComputerRename -or $flags.DomainJoin))")
+        $out.Add("  File renames      $(@($flags.FileRenames).Count)")
     }
 
-    if ($Report.LogErrors.Count) {
-        $shown = @($Report.LogErrors | Sort-Object LastSeen -Descending | Select-Object -First 5)
-        $out.Add(''); $out.Add(" RECENT LOG ERRORS ($($shown.Count) of $($Report.LogErrors.Count); use -View LogError for all)")
+    # Known codes show their meaning; IDs are dropped because they push the
+    # useful part of the line out of view.
+    $entries = @(foreach ($entry in $Report.LogErrors) {
+            $near = $entry.Source -eq 'CBS.log' -and @($Report.CbsTimes | Where-Object { [math]::Abs(($entry.LastSeen - $_).TotalMinutes) -le 60 }).Count -gt 0
+            $text = if ($entry.Source -ne 'CBS.log' -and $entry.Code -and $script:ErrorCatalog.ContainsKey($entry.Code)) { "$($entry.Code) $(Get-PatchErrorText $entry.Code)" }
+            else { ($entry.Message -replace '\(?\{?[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?\)?', '' -replace '\s+', ' ').Trim() }
+            [pscustomobject]@{ LastSeen = $entry.LastSeen; Source = $entry.Source; Count = $entry.Count; Near = $near; Text = $text }
+        })
+    if ($Report.CbsTimes.Count) {
+        & $section 'CBS.LOG AROUND THE FAILURE'
+        $close = @($entries | Where-Object Near | Sort-Object LastSeen | Select-Object -First 4)
+        foreach ($entry in $close) {
+            $prefix = "  $($entry.LastSeen.ToString('MM-dd HH:mm'))  "
+            foreach ($line in Split-Text $entry.Text ($width - $prefix.Length)) { $out.Add($prefix + $line); $prefix = ' ' * $prefix.Length }
+        }
+        if (-not $close.Count) { $out.Add('  Nothing in the current log.') }
+        $out.Add('  Use -CbsDetail for the full excerpt, including compressed logs.')
+    }
+    $other = @($entries | Where-Object { -not $_.Near } | Group-Object Source, Text | ForEach-Object {
+            $latest = $_.Group | Sort-Object LastSeen -Descending | Select-Object -First 1
+            $latest.Count = ($_.Group | Measure-Object Count -Sum).Sum
+            $latest
+        } | Sort-Object LastSeen -Descending)
+    if ($other.Count) {
+        $shown = @($other | Select-Object -First 5)
+        & $section "OTHER LOG ERRORS ($($shown.Count) of $($other.Count); -View LogError for all)"
         foreach ($entry in $shown) {
-            $text = "$($entry.Code) $($entry.Message)".Trim()
-            $head = '  {0}  {1,-18} x{2,-4} ' -f $entry.LastSeen.ToString('MM-dd HH:mm'), $entry.Source, $entry.Count
+            $head = '  {0}  {1,-26} x{2,-4} ' -f $entry.LastSeen.ToString('MM-dd HH:mm'), $entry.Source, $entry.Count
             $room = $width - $head.Length
+            $text = $entry.Text
             if ($text.Length -gt $room) { $text = $text.Substring(0, $room - 3) + '...' }
             $out.Add($head + $text)
         }
     }
 
     if ($Report.NotChecked.Count) {
-        $out.Add(''); $out.Add(' NOT CHECKED')
+        & $section 'NOT CHECKED'
         foreach ($gap in $Report.NotChecked) {
-            $lines = @(Split-Text "$($gap.Area): $($gap.Detail)" ($width - 4))
-            foreach ($line in $lines) { $out.Add("  $line") }
+            foreach ($line in Split-Text "$($gap.Area): $($gap.Detail)" ($width - 4)) { $out.Add("  $line") }
         }
     }
     $out.Add('')
     $out -join [Environment]::NewLine
+}
+
+function Format-CbsDetail {
+    param($Detail)
+
+    $width = 100
+    $out = [System.Collections.Generic.List[string]]::new()
+    $out.Add("-- CBS.LOG ON $($Detail.ServerName) ".PadRight($width, '-'))
+    $anyMark = $false
+    foreach ($window in $Detail.Windows) {
+        $out.Add('')
+        $out.Add(" Around $($window.Time.ToString('yyyy-MM-dd HH:mm')) ($($window.From.Substring(11, 5)) to $($window.To.Substring(11, 5)))")
+        if (-not $window.Covered) { $out.Add('  No log lines from this time are left on the server.'); continue }
+        if (-not @($window.Entries).Count) { $out.Add('  CBS was active, but logged no errors.'); continue }
+        $marked = $false
+        foreach ($entry in $window.Entries) {
+            $mark = ' '
+            if ($entry.IsError -and -not $marked) { $mark = '>'; $marked = $true; $anyMark = $true }
+            $head = ' {0} {1} {2,-5} ' -f $mark, $entry.Time, $(if ($entry.Count -gt 1) { "x$($entry.Count)" } else { '' })
+            foreach ($line in Split-Text $entry.Message ($width - $head.Length)) { $out.Add($head + $line); $head = ' ' * $head.Length }
+            if ($mark -eq '>' -and $entry.Code) { $out.Add((' ' * $head.Length) + "= $(Get-PatchErrorText $entry.Code)") }
+        }
+        $repeats = ($window.Entries | Measure-Object Count -Sum).Sum
+        if ($window.Total -gt $repeats) { $out.Add("  ... $($window.Total - $repeats) more line(s) not shown") }
+    }
+    foreach ($note in $Detail.Notes) { $out.Add("  Note: $note") }
+    $out.Add('')
+    if ($anyMark) { $out.Add('  > marks the first serious error. Start reading there.') }
+    else { $out.Add('  No serious error found. Messages without a mark also appear during successful installs.') }
+    $out.Add('')
+    $out -join [Environment]::NewLine
+}
+
+function Invoke-PatchCollector {
+    # Runs a collector locally or over remoting. Returns name -> data or error.
+    param([string[]]$Name, [scriptblock]$Script, [object[]]$Arguments, [pscredential]$Credential, [int]$ThrottleLimit = 32)
+
+    $useCredential = $Credential -and $Credential -ne [pscredential]::Empty
+    $output = @{}
+    $remote = @(foreach ($item in $Name) {
+            if (-not $useCredential -and $item -in '.', 'localhost', $env:COMPUTERNAME) {
+                $output[$item] = [pscustomobject]@{ Data = [System.Management.Automation.PSSerializer]::Deserialize((& $Script @Arguments)); Problem = $null }
+            }
+            else { $item }
+        })
+    if ($remote.Count) {
+        $parameters = @{
+            ComputerName  = $remote
+            ScriptBlock   = $Script
+            ArgumentList  = $Arguments
+            ThrottleLimit = $ThrottleLimit
+            SessionOption = New-PSSessionOption -OpenTimeout 30000 -OperationTimeout 300000
+            ErrorAction   = 'SilentlyContinue'
+            ErrorVariable = 'remoteErrors'
+        }
+        if ($useCredential) { $parameters.Credential = $Credential }
+        $remoteErrors = @()
+        foreach ($result in Invoke-Command @parameters) {
+            $output[$result.PSComputerName] = [pscustomobject]@{ Data = [System.Management.Automation.PSSerializer]::Deserialize([string]$result); Problem = $null }
+        }
+        foreach ($item in $remote | Where-Object { -not $output.ContainsKey($_) }) {
+            $problem = $remoteErrors | Where-Object {
+                "$($_.TargetObject)" -eq $item -or ($_.PSObject.Properties['OriginInfo'] -and $_.OriginInfo.PSComputerName -eq $item)
+            } | Select-Object -First 1
+            $output[$item] = [pscustomobject]@{ Data = $null; Problem = if ($problem) { $problem.Exception.Message } else { 'No data was returned.' } }
+        }
+    }
+    $output
 }
 
 function Get-PatchInfo {
@@ -1003,6 +1325,12 @@ function Get-PatchInfo {
     .PARAMETER CheckComponentStore
     Also asks DISM whether the component store is flagged as corrupt.
 
+    .PARAMETER CbsDetail
+    Also shows the full CBS.log errors around each failure. Compressed
+    logs are unpacked to a temporary folder on the server and removed afterwards.
+
+    The normal report already shows the key lines if they are in a current log.
+
     .PARAMETER ThrottleLimit
     How many servers to query at the same time. Default 32.
 
@@ -1011,6 +1339,9 @@ function Get-PatchInfo {
 
     .EXAMPLE
     Get-PatchInfo -ServerName dc01.domain.com -Credential (Get-Credential)
+
+    .EXAMPLE
+    Get-PatchInfo -ServerName server.domain.com -CbsDetail
 
     .EXAMPLE
     Get-Content .\servers.txt | Get-PatchInfo -View Summary
@@ -1045,6 +1376,8 @@ function Get-PatchInfo {
 
         [switch]$CheckComponentStore,
 
+        [switch]$CbsDetail,
+
         [ValidateRange(1, 256)]
         [int]$ThrottleLimit = 32
     )
@@ -1063,62 +1396,42 @@ function Get-PatchInfo {
     end {
         $kbList = @($KB | Where-Object { $_ } | ForEach-Object { 'KB' + ($_ -replace '\D') })
         $useCredential = $Credential -ne [pscredential]::Empty
-        $arguments = @($Days, $kbList, [bool]$CheckComponentStore)
+        $useColor = $View -eq 'Report' -and (Test-CanColor $MyInvocation)
+        $collected = Invoke-PatchCollector -Name $targets -Script $script:Collector -Arguments $Days, $kbList, ([bool]$CheckComponentStore) -Credential $Credential -ThrottleLimit $ThrottleLimit
 
-        $local = @($targets | Where-Object { -not $useCredential -and $_ -in '.', 'localhost', $env:COMPUTERNAME })
-        $remote = @($targets | Where-Object { $_ -notin $local })
-
-        $reports = @(
-            foreach ($name in $local) {
-                $data = [System.Management.Automation.PSSerializer]::Deserialize((& $script:Collector @arguments))
-                ConvertTo-PatchReport -ServerName $env:COMPUTERNAME -Data $data -Days $Days -KB $kbList
+        foreach ($name in $targets) {
+            $answer = $collected[$name]
+            $report = if ($answer.Data) {
+                $label = if (-not $useCredential -and $name -in '.', 'localhost') { $env:COMPUTERNAME } else { $name }
+                ConvertTo-PatchReport -ServerName $label -Data $answer.Data -Days $Days -KB $kbList
             }
-            if ($remote.Count) {
-                $parameters = @{
-                    ComputerName  = $remote
-                    ScriptBlock   = $script:Collector
-                    ArgumentList  = $arguments
-                    ThrottleLimit = $ThrottleLimit
-                    SessionOption = New-PSSessionOption -OpenTimeout 30000 -OperationTimeout 300000
-                    ErrorAction   = 'SilentlyContinue'
-                    ErrorVariable = 'remoteErrors'
-                }
-                if ($useCredential) { $parameters.Credential = $Credential }
-                $remoteErrors = @()
-                $results = @{}
-                foreach ($result in Invoke-Command @parameters) { $results[$result.PSComputerName] = $result }
+            else { ConvertTo-UnreachableReport -ServerName $name -Message $answer.Problem -UsedCredential $useCredential }
 
-                foreach ($name in $remote) {
-                    if ($results.ContainsKey($name)) {
-                        $data = [System.Management.Automation.PSSerializer]::Deserialize([string]$results[$name])
-                        ConvertTo-PatchReport -ServerName $name -Data $data -Days $Days -KB $kbList
+            if ($View -eq 'Report') {
+                # A type name marks the object for color without adding a property.
+                if ($useColor) { $report.PSObject.TypeNames.Add('PatchInfo.Color') }
+                $report
+                if ($CbsDetail -and $report.CbsTimes.Count) {
+                    $times = [string[]]@($report.CbsTimes | ForEach-Object { $_.ToString('s') })
+                    $detail = (Invoke-PatchCollector -Name $name -Script $script:CbsCollector -Arguments (, $times) -Credential $Credential)[$name]
+                    if ($detail.Data) {
+                        [pscustomobject]@{ PSTypeName = 'PatchInfo.CbsDetail'; ServerName = $report.ServerName; Windows = @($detail.Data.Windows); Notes = @($detail.Data.Notes) }
                     }
-                    else {
-                        $problem = $remoteErrors | Where-Object {
-                            "$($_.TargetObject)" -eq $name -or ($_.PSObject.Properties['OriginInfo'] -and $_.OriginInfo.PSComputerName -eq $name)
-                        } | Select-Object -First 1
-                        $message = if ($problem) { $problem.Exception.Message } else { 'No data was returned.' }
-                        ConvertTo-UnreachableReport -ServerName $name -Message $message -UsedCredential $useCredential
-                    }
+                    else { Write-Error "$($report.ServerName): could not read CBS.log. $($detail.Problem)" -TargetObject $report.ServerName }
                 }
             }
-        )
-
-        foreach ($report in $reports) {
-            switch ($View) {
-                'Report' { $report }
-                'Summary' { $report.PSObject.TypeNames.Insert(0, 'PatchInfo.Summary'); $report }
-                default {
-                    if ($report.Verdict -eq 'Unreachable') {
-                        Write-Error "$($report.ServerName): $($report.Findings[0].Detail)" -TargetObject $report.ServerName
-                        continue
-                    }
-                    $items = if ($View -eq 'Update') { $report.Updates } else { $report.LogErrors }
-                    foreach ($item in $items) {
-                        $row = $item | Select-Object @{ Name = 'ServerName'; Expression = { $report.ServerName } }, *
-                        $row.PSObject.TypeNames.Insert(0, "PatchInfo.$View")
-                        $row
-                    }
+            elseif ($View -eq 'Summary') {
+                $report.PSObject.TypeNames.Insert(0, 'PatchInfo.Summary')
+                $report
+            }
+            elseif ($report.Verdict -eq 'Unreachable') {
+                Write-Error "$($report.ServerName): $($report.Findings[0].Detail)" -TargetObject $report.ServerName
+            }
+            else {
+                foreach ($item in $(if ($View -eq 'Update') { $report.Updates } else { $report.LogErrors })) {
+                    $row = $item | Select-Object @{ Name = 'ServerName'; Expression = { $report.ServerName } }, *
+                    $row.PSObject.TypeNames.Insert(0, "PatchInfo.$View")
+                    $row
                 }
             }
         }

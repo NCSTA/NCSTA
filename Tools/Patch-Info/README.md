@@ -2,7 +2,7 @@
 
 `Get-PatchInfo` answers one question: a server was reported as unable to patch, so is something actually wrong with it? It compares the KBs SCCM downloaded to `ccmcache` with what is installed, checks the usual causes, and gives one verdict with a suggested next step.
 
-The command is read-only. It never clears flags, restarts services or repairs anything. Everything is read from the server itself, so neither side needs internet access.
+The command is read-only. It never clears flags, restarts services or repairs anything. The one time it writes to a server is with `-CbsDetail`, which may unpack compressed CBS logs to a temporary folder and removes it afterwards. Everything is read from the server itself, so neither side needs internet access.
 
 ## Usage
 
@@ -24,6 +24,7 @@ Get-PatchInfo server1, server2 -View Update | Export-Csv .\updates.csv -NoTypeIn
 | `-KB` | Report on specific KBs, whether or not they are in `ccmcache` |
 | `-View` | `Report` (default), `Summary` (one row per server), `Update` (one row per KB), `LogError` |
 | `-CheckComponentStore` | Also ask DISM whether the component store is flagged as corrupt |
+| `-CbsDetail` | Also show the full CBS.log errors from 45 minutes before to 15 minutes after each failure, including compressed logs |
 | `-ThrottleLimit` | Servers queried at the same time. Default 32 |
 
 To call it by name from any session on the management VDI, copy the module once from an elevated prompt:
@@ -36,25 +37,38 @@ Copy-Item .\PatchInfo "$env:ProgramFiles\WindowsPowerShell\Modules\PatchInfo" -R
 
 ```text
 ====================================================================================================
- server.domain.com                                                                 STALE REBOOT FLAG
- Server is fine; SCCM is holding an old reboot flag
+ server.domain.com                                                                     PATCH FAILED
+ 1 update(s) failed to install
 ====================================================================================================
- OS         Microsoft Windows Server 2022 Standard (20348.4400)
- Last boot  2026-12-15 03:12 (5 days ago)    C: free  41.7 GB
- Last CU    20348.4400 installed 2026-12-15 03:10
- SCCM       client 5.00.9132.1011    last scan 2026-12-20 04:02    next window 2026-12-21 02:00
+ Likely cause
+  1. Servicing looks stuck since 2026-11-20 02:01; later updates probably fail because of it
+  2. SCCM has no usable maintenance window, so it will not install updates by itself
 
- FINDINGS
-  [WARN] Only the SCCM client says a reboot is pending; Windows does not
-         -> Likely a stale flag. Restart the CcmExec service and rescan; reboot if it returns.
+ OS         Microsoft Windows Server 2025 Datacenter (26100.33822)
+ Last boot  2026-11-20 21:32 (30 days ago)    C: free  70.7 GB
+ Last CU    none fully installed; 26100.33822 is install pending
+ SCCM       client 5.00.9152.1006    last scan 2026-12-21 17:15
+ Window     none usable
 
- UPDATES (last 30 days)
-  KB         Status         Cached      Evidence
-  KB5000011  Installed      2026-12-10  Listed as installed (Windows)
+-- FINDINGS ----------------------------------------------------------------------------------------
+  [FAIL] pending.xml from 2026-11-20 02:01 survived the last boot, and Windows servicing is asking
+         for another reboot
+         -> Reboot once, then run this again. If pending.xml is still there, repair servicing before
+            patching; do not just delete the file.
 
- REBOOT FLAGS
-  Servicing no | Windows Update no | SCCM YES | pending.xml no | File renames 0 | Rename/join no
+  [FAIL] KB5000001 failed to install 0x8000ffff - System log 2026-12-17 22:22: E_UNEXPECTED:
+         unexpected failure
+         -> Use -CbsDetail to see the first error in CBS.log around the failure.
+
+-- UPDATES (last 30 days; logs searched from 2026-11-19) -------------------------------------------
+  KB         Type        Status         Cached      Evidence
+  KB5000001  .NET        Failed         2026-12-08  0x8000ffff System log 2026-12-17 22:22:
+                                                    E_UNEXPECTED: unexpected failure
+  KB5000002  Windows CU  NotProcessed   2026-12-10  0x80240035 Skipped 2026-12-17 22:22 after
+                                                    KB5000001 failed in the same run
 ```
+
+The full report also lists the reboot flags, the CBS.log lines closest to the failure and other recent log errors. The verdict and the FAIL/WARN tags are colored when the report goes straight to the console. Output that is piped, assigned or redirected stays plain text. Set the environment variable `NO_COLOR` to switch color off completely, for example when a whole script is redirected to a file.
 
 ## Verdicts
 
@@ -93,10 +107,13 @@ Copy-Item .\PatchInfo "$env:ProgramFiles\WindowsPowerShell\Modules\PatchInfo" -R
 - Repair advice always uses a local `/Source` with `/LimitAccess`, because the servers cannot download repair files.
 - SCCM normally ignores "all deployments" maintenance windows for updates once an update window exists, so only the windows that count are shown.
 - Microsoft does not document the unit of the maximum run time on the client. Values of 300 or more are read as seconds, smaller ones as minutes.
+- If servicing got stuck before the requested period, event and CBS logs are searched back to that day, up to 180 days.
+- `NotProcessed` means Windows Update skipped the update, usually because another one failed first. Fix that one.
+- A maintenance window in 2037 or later, or one with no length, is a placeholder and not counted as a window. It is only a warning if updates are outstanding.
 - An older cumulative update that failed is shown as `Superseded` once a later one is installed.
 - `Unverified` means no trace of an install, failure or scan was found. Often the update does not apply to that server.
 - CBS.log contains harmless "failures" even on healthy servers. Known noise such as `0x800f0805` is left out. Defender definition updates are ignored too.
-- Older CBS logs that Windows has compressed to `.cab` are not read, and cached content without a KB number in any file name is skipped. The report lists how many of each under Not checked.
+- Older CBS logs that Windows has compressed to `.cab` are only read with `-CbsDetail`, and cached content without a KB number in any file name is skipped. The report lists how many of each under Not checked.
 - The SCCM site itself is not queried. If a server is `Healthy` here but SCCM shows it as non-compliant, the site data may be out of date.
 - Times are the server's local time.
 

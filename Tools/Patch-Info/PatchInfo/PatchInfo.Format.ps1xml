@@ -17,6 +17,21 @@
       </CustomControl>
     </View>
     <View>
+      <Name>PatchInfo.CbsDetail</Name>
+      <ViewSelectedBy><TypeName>PatchInfo.CbsDetail</TypeName></ViewSelectedBy>
+      <CustomControl>
+        <CustomEntries>
+          <CustomEntry>
+            <CustomItem>
+              <ExpressionBinding>
+                <ScriptBlock>&amp; (@(Get-Module PatchInfo)[0]) { param($Detail) Format-CbsDetail -Detail $Detail } $_</ScriptBlock>
+              </ExpressionBinding>
+            </CustomItem>
+          </CustomEntry>
+        </CustomEntries>
+      </CustomControl>
+    </View>
+    <View>
       <Name>PatchInfo.Summary</Name>
       <ViewSelectedBy><TypeName>PatchInfo.Summary</TypeName></ViewSelectedBy>
       <TableControl>

@@ -23,11 +23,13 @@ BeforeAll {
         "$stamp, Info                  CBS    Failed to execute installer 12 [HRESULT = 0x800f0922 - CBS_E_INSTALLERS_FAILED]"
         "$stamp, Info                  CBS    Failed to execute installer 13 [HRESULT = 0x800f0922 - CBS_E_INSTALLERS_FAILED]"
         "$stamp, Error                 CSI    00000001 Corrupt manifest found in the store"
+        "$stamp, Info                  CBS    Failed to process pending operations [HRESULT = 0x8000ffff - E_UNEXPECTED]"
         "$stamp, Info                  CBS    Appl: detect complete"
     )
     $ccm = { param($Text, $Type) '<![LOG[{0}]LOG]!><time="{1}.123+300" date="{2}" component="WUAHandler" context="" type="{3}" thread="1" file="a.cpp:1">' -f $Text, $recent.ToString('HH:mm:ss'), $recent.ToString('MM-dd-yyyy'), $Type }
     Set-Content "$fake\CCM\Logs\WUAHandler.log" @((& $ccm 'Scan started' 1), (& $ccm "OnSearchComplete - Failed to end search job.`r`nError = 0x80072ee2." 3), (& $ccm 'Group policy settings were overwritten by a higher authority (Domain Controller) to: Server  and Policy NOT CONFIGURED. Error = 0x87d00692' 2))
     Set-Content "$fake\CCM\Logs\DataTransferService.log" (& $ccm 'Job failed (0x80070002)' 3)
+    Set-Content "$fake\CCM\Logs\CAS.log" (& $ccm 'Error: DeleteDirectory:- Failed to delete Directory with Error 0x00000003.' 3)
     Set-Content "$fake\CCM\Logs\Unrelated.log" (& $ccm 'Not a patching log' 3)
 
     # Functions win over cmdlets, so these stand in for the SCCM client.
@@ -53,6 +55,54 @@ BeforeAll {
         $script:Data = [System.Management.Automation.PSSerializer]::Deserialize((& $collector 30 @('KB5000009') $false))
     }
     finally { $env:windir = $script:RealWindir }
+}
+
+Describe 'CBS excerpt' {
+    BeforeAll {
+        $folder = Join-Path $TestDrive 'Cbs\Logs\CBS'
+        $null = New-Item -ItemType Directory -Force $folder
+        $script:At = [datetime]'2026-12-10 22:22:00'
+        # The failure sits in a compressed log, as it often does days later.
+        $plain = Join-Path $TestDrive 'CbsPersist_1.log'
+        Set-Content $plain @(
+            '2026-12-10 20:00:00, Error                 CBS    Too early [HRESULT = 0x800f0831]'
+            '2026-12-10 22:00:00, Info                  CBS    Nothing to see here, move along please'
+            '2026-12-10 22:01:00, Info                  CBS    Failed to open package [HRESULT = 0x800f0805]'
+            '2026-12-10 22:02:00, Info                  CBS    Failed to read PendingCurrentBuildNumber from the registry. [HRESULT = 0x80070490 - ERROR_NOT_FOUND]'
+            '2026-12-10 22:03:00, Info                  CBS    Failed to notify a listener [HRESULT = 0x80070002]'
+            '2026-12-10 22:10:00, Info                  CBS    Failed to process pending operations [HRESULT = 0x8000ffff - E_UNEXPECTED]'
+            '2026-12-10 22:11:00, Info                  CBS    Failed to process pending operations [HRESULT = 0x8000ffff - E_UNEXPECTED]'
+            '2026-12-10 22:20:00, Error                 CSI    00000012 Later error in the same run'
+        )
+        $null = & "$env:SystemRoot\System32\makecab.exe" $plain "$folder\CbsPersist_1.cab"
+        (Get-Item "$folder\CbsPersist_1.cab").LastWriteTime = [datetime]'2026-12-12'
+        Set-Content "$folder\CBS.log" '2026-12-15 10:00:00, Error                 CBS    Unrelated newer problem in the log'
+        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'PatchInfo-*').Count
+        $collector = [scriptblock]::Create((InModuleScope PatchInfo { $script:CbsCollector.ToString() }))
+        $real = $env:windir
+        try {
+            $env:windir = Join-Path $TestDrive 'Cbs'
+            $script:Detail = [System.Management.Automation.PSSerializer]::Deserialize((& $collector ([string[]]@($At.ToString('s'), '2026-11-01T02:00:00'))))
+        }
+        finally { $env:windir = $real }
+        $script:Leftover = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'PatchInfo-*').Count - $before
+    }
+    It 'reads a compressed log, in order, without noise or other times' {
+        $entries = @($Detail.Windows[0].Entries)
+        $entries.Code | Should -Be '0x80070002', '0x8000ffff', ''
+        $entries[1].Count | Should -Be 2
+        $entries[2].Message | Should -Match 'Later error'
+    }
+    It 'marks the first serious error, not the first message' { @($Detail.Windows[0].Entries | Where-Object IsError)[0].Code | Should -Be '0x8000ffff' }
+    It 'returns an empty list, not a broken entry, when nothing matched' { @($Detail.Windows[1].Entries).Count | Should -Be 0 }
+    It 'says when the log does not reach back far enough' { $Detail.Windows[1].Covered | Should -BeFalse }
+    It 'removes its temporary folder' { $Leftover | Should -Be 0 }
+    It 'marks the first error in the view' {
+        $object = [pscustomobject]@{ PSTypeName = 'PatchInfo.CbsDetail'; ServerName = 'x'; Windows = @($Detail.Windows); Notes = @($Detail.Notes) }
+        $text = $object | Out-String -Width 120
+        $text | Should -Match '> 22:10:00 x2'
+        $text | Should -Match 'No log lines from this time'
+    }
 }
 
 Describe 'Collector' {
@@ -86,7 +136,8 @@ Describe 'Collector' {
     It 'finds pending.xml' { $Data.Reboot.PendingXml | Should -BeOfType [datetime] }
     It 'groups CBS failures and drops noise and old lines' {
         $cbs = @($Data.LogErrors | Where-Object Source -eq 'CBS.log')
-        $cbs.Count | Should -Be 2
+        $cbs.Count | Should -Be 3
+        $cbs.Code | Should -Contain '0x8000ffff'
         ($cbs | Where-Object Code -eq '0x800f0922').Count | Should -Be 2
         $cbs.Code | Should -Not -Contain '0x800f0805'
         $cbs.Code | Should -Not -Contain '0x80073712'

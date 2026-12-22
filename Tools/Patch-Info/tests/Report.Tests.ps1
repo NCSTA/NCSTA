@@ -19,7 +19,9 @@ BeforeAll {
             Cache = @(New-Cache KB5000001); Installed = @(New-Installed KB5000001); Attempts = @()
             Reboot = [pscustomobject]$reboot; Sccm = [pscustomobject]$sccm; LogErrors = @(); ComponentStore = $null; Gaps = @()
             BootFreeMB = 70; Crashes = @(); Skipped = [pscustomobject]@{ Folders = 0; Cabs = 0 }
-            Rollup = [pscustomobject]@{ Build = '26100.1'; InstalledOn = $Now.AddDays(-8) }
+            Rollup = [pscustomobject]@{ Build = '26100.1'; State = 112; InstalledOn = $Now.AddDays(-8) }
+            NewestRollup = [pscustomobject]@{ Build = '26100.1'; State = 112; InstalledOn = $Now.AddDays(-8) }
+            LogsFrom = $Now.AddDays(-30)
         }
         foreach ($key in $Set.Keys) { $data[$key] = $Set[$key] }
         [pscustomobject]$data
@@ -29,7 +31,7 @@ BeforeAll {
         foreach ($key in $Set.Keys) { $policy[$key] = $Set[$key] }
         [pscustomobject]$policy
     }
-    function New-Window([int]$Minutes) { [pscustomobject]@{ Start = $Now.AddDays(1); End = $Now.AddDays(1).AddMinutes($Minutes); Minutes = $Minutes } }
+    function New-Window([int]$Minutes) { [pscustomobject]@{ Start = $Now.AddDays(1); End = $Now.AddDays(1).AddMinutes($Minutes); Minutes = $Minutes; Usable = $true } }
     function New-Cache([string[]]$KB) { [pscustomobject]@{ Folder = 'a'; CachedOn = $Now.AddDays(-8); KBs = $KB } }
     function New-Installed([string]$KB, [string]$Title) { [pscustomobject]@{ KB = $KB; Source = 'Windows'; Title = $Title } }
     function New-Attempt([string]$KB, [string]$Outcome, [double]$DaysAgo, [string]$Code, [string]$Title) {
@@ -57,6 +59,8 @@ Describe 'Update status' {
         @{ Case = 'the update rolled back after a success'; Expected = 'Failed'; Set = { @{ Installed = @(); Attempts = @((New-Attempt KB5000001 Success 3), (New-Attempt KB5000001 Failed 2 0x800f0922)) } } }
         @{ Case = 'a reboot was requested and none happened'; Expected = 'PendingReboot'; Set = { @{ Attempts = @(New-Attempt KB5000001 RebootRequired 1) } } }
         @{ Case = 'a reboot was requested and done'; Expected = 'Installed'; Set = { @{ Attempts = @(New-Attempt KB5000001 RebootRequired 9) } } }
+        @{ Case = 'the reboot happened but the install never completed'; Expected = 'Missing'; Set = { @{ Installed = @(); Attempts = @(New-Attempt KB5000001 RebootRequired 9) } } }
+        @{ Case = 'Windows Update skipped it'; Expected = 'NotProcessed'; Set = { @{ Installed = @(); Attempts = @(New-Attempt KB5000001 Failed 2 0x80240035) } } }
         @{ Case = 'nothing is known'; Expected = 'Unverified'; Set = { @{ Installed = @() } } }
         @{ Case = 'it shares a folder with an installed update'; Expected = 'Bundled'; Set = { @{ Cache = @(New-Cache KB5000001, KB5000002); Installed = @(New-Installed KB5000002) } } }
     ) {
@@ -170,6 +174,66 @@ Describe 'Offline advice' {
     }
 }
 
+Describe 'Stuck servicing without a usable window' {
+    # Taken from a real server: servicing stuck since the previous month, one
+    # failed update, one skipped with it, and only a placeholder window.
+    BeforeAll {
+        $stuckAt = $Now.AddDays(-32); $failedAt = $Now.AddDays(-5)
+        $placeholder = [pscustomobject]@{ Start = [datetime]'2037-12-31 19:00'; End = [datetime]'2037-12-31 19:00'; Minutes = 0; Usable = $false }
+        $cleanup = New-LogError ContentTransferManager.log 0x80070002 1
+        $far = New-LogError UpdatesDeployment.log 0x87d00667 0.5
+        $cbs = New-LogError CBS.log 0x800f0922 5
+        $script:Case = New-TestData @{
+            Cache = @(New-Cache KB5000001, KB5000002, KB5000003); Installed = @(); Rollup = $null
+            NewestRollup = [pscustomobject]@{ Build = '26100.2'; State = 96; InstalledOn = $null }
+            System = [pscustomobject]@{ OS = 'Windows Server 2025'; Build = '26100.2'; LastBoot = $Now.AddDays(-31); FreeGB = 70; SizeGB = 120 }
+            LogsFrom = $Now.AddDays(-33); LogErrors = @($cleanup, $far, $cbs)
+            Attempts = @(
+                [pscustomobject]@{ Time = $stuckAt; KB = 'KB5000009'; Source = 'Setup log'; Outcome = 'RebootRequired'; Code = $null; Title = $null }
+                [pscustomobject]@{ Time = $failedAt; KB = 'KB5000001'; Source = 'System log'; Outcome = 'Failed'; Code = '0x8000ffff'; Title = '2026-12 Cumulative Update for .NET Framework 4.8.1 (KB5000001)' }
+                [pscustomobject]@{ Time = $failedAt; KB = 'KB5000002'; Source = 'System log'; Outcome = 'Failed'; Code = '0x80240035'; Title = '2026-12 Security Update (KB5000002) (26100.3)' }
+            )
+        } -Flags @{ CbsRebootPending = $true; PendingXml = $stuckAt; FileRenames = @('C:\a') } -Client @{ Windows = @($placeholder); Scan = @(New-Scan KB5000003 Missing) }
+        $script:Report = Get-Report $Case
+        $script:Text = $Report | Out-String -Width 120
+    }
+    It 'counts one failure and one skipped update' {
+        $Report.FailedCount | Should -Be 1
+        ($Report.Updates | Where-Object KB -eq 'KB5000002').Evidence | Should -Match 'after KB5000001 failed'
+    }
+    It 'names both likely causes, servicing first' {
+        $Report.LikelyCause.Count | Should -Be 2
+        $Report.LikelyCause[0] | Should -Match 'stuck since .*KB5000009'
+        $Report.LikelyCause[1] | Should -Match 'maintenance window'
+    }
+    It 'gives one reboot instruction' { @($Report.Findings.Action -match '^Reboot').Count | Should -Be 1 }
+    It 'does not blame downloads for cached updates' { $Report.Findings.Detail -match 'download problem' | Should -BeNullOrEmpty }
+    It 'does not show the placeholder as the next window' {
+        $Text | Should -Match 'Window\s+none usable'
+        $Report.NextWindow | Should -BeNullOrEmpty
+    }
+    It 'explains the missing cumulative update' { $Text | Should -Match 'none fully installed; 26100\.2 is install pending' }
+    It 'explains why an update was not tried' { ($Report.Updates | Where-Object KB -eq 'KB5000003').Evidence | Should -Match 'cached, but no install was attempted' }
+    It 'labels updates' { ($Report.Updates | Where-Object KB -in 'KB5000001', 'KB5000002').Type | Should -Be '.NET', 'Windows CU' }
+    It 'shows CBS lines near the failure and says how far back it looked' {
+        $Text | Should -Match 'CBS\.LOG AROUND THE FAILURE'
+        $Text | Should -Match 'logs searched from'
+    }
+    It 'stays quiet about a placeholder window when nothing is outstanding' {
+        $quiet = New-TestData -Client @{ Windows = @([pscustomobject]@{ Start = [datetime]'2037-12-31'; End = [datetime]'2037-12-31'; Minutes = 0; Usable = $false }) }
+        (Get-Report $quiet).Verdict | Should -Be 'Healthy'
+    }
+}
+
+Describe 'Color' {
+    It 'is absent from plain reports and present only when marked' {
+        $report = Get-Report (New-TestData)
+        $report | Out-String | Should -Not -Match ([char]27)
+        $report.PSObject.TypeNames.Add('PatchInfo.Color')
+        InModuleScope PatchInfo -Parameters @{ Report = $report } { param($Report) Format-PatchReport $Report } | Should -Match "$([char]27)\[92mHEALTHY"
+    }
+}
+
 Describe 'Output' {
     It 'renders every section through the default view within 100 columns' {
         $data = New-TestData @{
@@ -177,7 +241,7 @@ Describe 'Output' {
             LogErrors = @(New-LogError CBS.log 0x800f0922 2); Gaps = @([pscustomobject]@{ Area = 'Component store'; Detail = 'x' * 250 })
         }
         $text = Get-Report $data | Out-String -Width 120
-        foreach ($expected in 'PATCH FAILED', 'FINDINGS', 'UPDATES', 'REBOOT FLAGS', 'RECENT LOG ERRORS', 'NOT CHECKED', '0x800f0922') { $text | Should -Match $expected }
+        foreach ($expected in 'PATCH FAILED', 'FINDINGS', 'UPDATES', 'REBOOT FLAGS', 'CBS.LOG AROUND', 'NOT CHECKED', '0x800f0922') { $text | Should -Match $expected }
         ($text -split '\r?\n' | ForEach-Object { $_.TrimEnd().Length } | Measure-Object -Maximum).Maximum | Should -BeLessOrEqual 100
     }
 }
@@ -206,6 +270,20 @@ Describe 'Get-PatchInfo remoting' {
         Should -Invoke Invoke-Command -ModuleName PatchInfo -ParameterFilter { $Credential.UserName -eq 'DOMAIN\admin' }
         $null = Get-PatchInfo -ServerName srv1.domain.com
         Should -Invoke Invoke-Command -ModuleName PatchInfo -ParameterFilter { -not $PesterBoundParameters.ContainsKey('Credential') }
+    }
+
+    It 'never colors output that is piped, assigned or saved' {
+        $file = Join-Path $TestDrive 'out.txt'
+        Get-PatchInfo srv1.domain.com > $file
+        $assigned = Get-PatchInfo srv1.domain.com
+        Get-Content $file -Raw | Should -Not -Match ([char]27)
+        $assigned | Out-String | Should -Not -Match ([char]27)
+        Get-PatchInfo srv1.domain.com | Out-String | Should -Not -Match ([char]27)
+    }
+
+    It 'makes no second connection unless -CbsDetail is used on a failure' {
+        $null = Get-PatchInfo srv1.domain.com -CbsDetail
+        Should -Invoke Invoke-Command -ModuleName PatchInfo -Times 1 -Exactly
     }
 
     It 'adds the server name to exported rows' {
