@@ -10,7 +10,7 @@ BeforeAll {
             FileRenames = @(); ComputerRename = $false; DomainJoin = $false; SccmPending = $false
         }
         foreach ($key in $Flags.Keys) { $reboot[$key] = $Flags[$key] }
-        $sccm = @{ Version = '5.00.9132'; LastScan = $Now.AddHours(-5); Deployed = @(); Scan = @(); NextWindow = $null }
+        $sccm = @{ Version = '5.00.9132'; LastScan = $Now.AddHours(-5); Deployed = @(); Scan = @(); Windows = @(); Policy = (New-Policy) }
         foreach ($key in $Client.Keys) { $sccm[$key] = $Client[$key] }
         $data = @{
             CollectedAt = $Now
@@ -18,10 +18,18 @@ BeforeAll {
             Services = @([pscustomobject]@{ Name = 'CcmExec'; Status = 'Running'; StartType = 'Automatic' })
             Cache = @(New-Cache KB5000001); Installed = @(New-Installed KB5000001); Attempts = @()
             Reboot = [pscustomobject]$reboot; Sccm = [pscustomobject]$sccm; LogErrors = @(); ComponentStore = $null; Gaps = @()
+            BootFreeMB = 70; Crashes = @(); Skipped = [pscustomobject]@{ Folders = 0; Cabs = 0 }
+            Rollup = [pscustomobject]@{ Build = '26100.1'; InstalledOn = $Now.AddDays(-8) }
         }
         foreach ($key in $Set.Keys) { $data[$key] = $Set[$key] }
         [pscustomobject]$data
     }
+    function New-Policy([hashtable]$Set = @{}) {
+        $policy = @{ ProvisioningMode = $false; UpdateServer = 'http://sup.domain.com:8530'; UseServer = $true; RegistryPol = 'Valid' }
+        foreach ($key in $Set.Keys) { $policy[$key] = $Set[$key] }
+        [pscustomobject]$policy
+    }
+    function New-Window([int]$Minutes) { [pscustomobject]@{ Start = $Now.AddDays(1); End = $Now.AddDays(1).AddMinutes($Minutes); Minutes = $Minutes } }
     function New-Cache([string[]]$KB) { [pscustomobject]@{ Folder = 'a'; CachedOn = $Now.AddDays(-8); KBs = $KB } }
     function New-Installed([string]$KB, [string]$Title) { [pscustomobject]@{ KB = $KB; Source = 'Windows'; Title = $Title } }
     function New-Attempt([string]$KB, [string]$Outcome, [double]$DaysAgo, [string]$Code, [string]$Title) {
@@ -30,8 +38,8 @@ BeforeAll {
     function New-Scan([string]$KB, [string]$Status, [string]$Title) {
         [pscustomobject]@{ KB = $KB; Status = $Status; Title = $Title; ScanTime = $Now.AddHours(-5) }
     }
-    function New-Deployed([string]$KB, [int]$State, [string]$Code) {
-        [pscustomobject]@{ KB = $KB; Title = $null; State = $State; Compliance = 0; Deadline = $null; Code = $Code }
+    function New-Deployed([string]$KB, [int]$State, [string]$Code, [int]$MaxMinutes = 60, [bool]$IgnoresWindow, $Deadline) {
+        [pscustomobject]@{ KB = $KB; Title = $null; State = $State; Compliance = 0; Deadline = $Deadline; Code = $Code; Percent = 35; MaxMinutes = $MaxMinutes; IgnoresWindow = $IgnoresWindow }
     }
     function New-LogError([string]$Source, [string]$Code, [double]$DaysAgo) {
         [pscustomobject]@{ Source = $Source; Code = $Code; Message = 'text'; Count = 3; LastSeen = $Now.AddDays(-$DaysAgo) }
@@ -57,9 +65,18 @@ Describe 'Update status' {
 
     It 'is <Expected> when SCCM state is <State>' -ForEach @(
         @{ State = 13; Expected = 'Failed' }, @{ State = 8; Expected = 'PendingReboot' }, @{ State = 14; Expected = 'Missing' }
+        @{ State = 5; Expected = 'InProgress' }, @{ State = 21; Expected = 'Missing' }, @{ State = 12; Expected = 'Installed' }, @{ State = 1; Expected = 'Missing' }
     ) {
         $data = New-TestData @{ Installed = @() } -Client @{ Deployed = @(New-Deployed KB5000001 $State 0x87d00668) }
         (Get-Report $data).Updates[0].Status | Should -Be $Expected
+    }
+
+    It 'explains what an update is waiting for (state <State>)' -ForEach @(
+        @{ State = 5; Text = 'downloading \(35%\)' }, @{ State = 21; Text = 'waiting to retry' }, @{ State = 14; Text = 'maintenance window' }
+        @{ State = 1; Text = 'deadline passed' }
+    ) {
+        $data = New-TestData @{ Installed = @() } -Client @{ Deployed = @(New-Deployed KB5000001 $State -Deadline $Now.AddDays(-2)) }
+        (Get-Report $data).Updates[0].Evidence | Should -Match $Text
     }
 
     It 'treats a success as missing when a later scan disagrees' {
@@ -108,9 +125,48 @@ Describe 'Verdict' {
         @{ Case = 'the store is repairable'; Expected = 'ServerFault'; Data = { New-TestData @{ ComponentStore = 'Repairable' } } }
         @{ Case = 'nothing was cached'; Expected = 'Review'; Data = { New-TestData @{ Cache = @() } } }
         @{ Case = 'the event log was denied'; Expected = 'Incomplete'; Data = { New-TestData @{ Gaps = @([pscustomobject]@{ Area = 'Setup event log'; Detail = 'denied' }) } } }
+        @{ Case = 'the last cumulative is old'; Expected = 'OutOfDate'; Data = { New-TestData @{ Rollup = [pscustomobject]@{ Build = '1.1'; InstalledOn = $Now.AddDays(-70) } } } }
+        @{ Case = 'the last cumulative is a month old'; Expected = 'Healthy'; Data = { New-TestData @{ Rollup = [pscustomobject]@{ Build = '1.1'; InstalledOn = $Now.AddDays(-36) } } } }
+        @{ Case = 'it is old and SCCM holds a reboot flag'; Expected = 'OutOfDate'; Data = { New-TestData @{ Rollup = [pscustomobject]@{ Build = '1.1'; InstalledOn = $Now.AddDays(-70) } } -Flags @{ SccmPending = $true } } }
+        @{ Case = 'the client is in provisioning mode'; Expected = 'SccmIssue'; Data = { New-TestData -Client @{ Policy = (New-Policy @{ ProvisioningMode = $true }) } } }
+        @{ Case = 'Registry.pol is corrupt'; Expected = 'SccmIssue'; Data = { New-TestData -Client @{ Policy = (New-Policy @{ RegistryPol = 'Corrupt' }) } } }
+        @{ Case = 'no update server is set'; Expected = 'SccmIssue'; Data = { New-TestData -Client @{ Policy = (New-Policy @{ UpdateServer = '' }) } } }
+        @{ Case = 'the boot partition is full'; Expected = 'ServerFault'; Data = { New-TestData @{ BootFreeMB = 6 } } }
+        @{ Case = 'the server crashed while patching'; Expected = 'Review'; Data = { New-TestData @{ Crashes = @($Now.AddDays(-2)); Attempts = @(New-Attempt KB5000001 Success 2.05) } } }
+        @{ Case = 'the server crashed on another day'; Expected = 'Healthy'; Data = { New-TestData @{ Crashes = @($Now.AddDays(-4)); Attempts = @(New-Attempt KB5000001 Success 2) } } }
+        @{ Case = 'packages wait without a reboot flag'; Expected = 'Review'; Data = { New-TestData -Flags @{ CbsPackages = 3 } } }
+        @{ Case = 'downloads fail and nothing is cached'; Expected = 'SccmIssue'; Data = { New-TestData @{ Cache = @(); LogErrors = @(New-LogError CAS.log 0x80070002 1) } } }
+        @{ Case = 'an old download error has no effect'; Expected = 'Healthy'; Data = { New-TestData @{ LogErrors = @(New-LogError CAS.log 0x80070002 1) } } }
         @{ Case = 'the disk is nearly full'; Expected = 'ServerFault'; Data = { New-TestData @{ System = [pscustomobject]@{ OS = 'x'; Build = '1'; LastBoot = $Now.AddDays(-5); FreeGB = 2; SizeGB = 100 } } } }
     ) {
         (Get-Report (& $Data)).Verdict | Should -Be $Expected
+    }
+}
+
+Describe 'Maintenance window' {
+    It '<Case>' -ForEach @(
+        @{ Case = 'flags a window that leaves no 5 minute margin'; Minutes = 64; Ignores = $false; Expected = $true }
+        @{ Case = 'accepts a window that just fits'; Minutes = 65; Ignores = $false; Expected = $false }
+        @{ Case = 'accepts a deployment that ignores windows'; Minutes = 10; Ignores = $true; Expected = $false }
+        @{ Case = 'accepts a server without windows'; Minutes = 0; Ignores = $false; Expected = $false }
+    ) {
+        $windows = @(if ($Minutes) { New-Window $Minutes })
+        $data = New-TestData @{ Installed = @() } -Client @{ Windows = $windows; Deployed = @(New-Deployed KB5000001 14 -MaxMinutes 60 -IgnoresWindow $Ignores) }
+        [bool]((Get-Report $data).Findings.Detail -match 'too short') | Should -Be $Expected
+    }
+}
+
+Describe 'Offline advice' {
+    It 'never suggests a repair without a local source' {
+        $data = New-TestData @{ Installed = @(); ComponentStore = 'Repairable'; Attempts = @(New-Attempt KB5000001 Failed 2 0x80073712) }
+        $repairs = @((Get-Report $data).Findings.Action -match 'RestoreHealth')
+        $repairs.Count | Should -Be 2
+        $repairs | ForEach-Object { $_ | Should -Match '/Source:.*/LimitAccess' }
+    }
+    It 'says what was skipped without changing the verdict' {
+        $report = Get-Report (New-TestData @{ Skipped = [pscustomobject]@{ Folders = 2; Cabs = 3 } })
+        $report.NotChecked.Count | Should -Be 2
+        $report.Verdict | Should -Be 'Healthy'
     }
 }
 

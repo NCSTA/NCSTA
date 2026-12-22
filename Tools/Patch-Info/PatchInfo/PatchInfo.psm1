@@ -4,11 +4,27 @@ Set-StrictMode -Version Latest
 # nothing about whether the server can take its monthly patches.
 $script:IgnoredKBs = 'KB2267602', 'KB4052623', 'KB2461484', 'KB890830'
 
+# The servers have no internet access, so a repair needs a local source.
+$script:RepairAdvice = 'Run DISM /Online /Cleanup-Image /RestoreHealth /Source:<path> /LimitAccess, using media or a healthy server of the same OS at the same or a newer patch level.'
+
+# A server patched every month never gets this old between cumulative updates.
+$script:MaxRollupAgeDays = 40
+
+# CCM_SoftwareUpdate.EvaluationState values where the client is still working.
+$script:ActiveStates = @{
+    2 = 'submitted'; 3 = 'detecting'; 4 = 'preparing download'; 5 = 'downloading'; 6 = 'waiting to install'; 7 = 'installing'; 11 = 'verifying'
+}
+$script:WaitingStates = @{
+    14 = 'Waiting for a maintenance window'; 15 = 'Waiting for a user to log on'; 16 = 'Waiting for users to log off'; 17 = 'Waiting for a user to log on'
+    18 = 'Waiting for a user to reconnect'; 19 = 'Waiting for users to log off'; 20 = 'Waiting for another update'; 21 = 'Failed earlier and waiting to retry'
+    22 = 'Waiting for presentation mode to end'; 23 = 'Waiting for orchestration'
+}
+
 $script:ErrorCatalog = @{
     '0x800f0922' = 'CBS_E_INSTALLERS_FAILED: an installer step failed', 'Check CBS.log around the failure, and free space on the EFI/System Reserved partition.'
-    '0x800f0831' = 'CBS_E_STORE_CORRUPTION: component store is corrupt', 'Run DISM /Online /Cleanup-Image /RestoreHealth, then retry the update.'
-    '0x80073712' = 'ERROR_SXS_COMPONENT_STORE_CORRUPT: component store is corrupt', 'Run DISM /Online /Cleanup-Image /RestoreHealth, then retry the update.'
-    '0x800f081f' = 'CBS_E_SOURCE_MISSING: files needed for the update were not found', 'Run DISM /RestoreHealth with a /Source from matching media, then retry.'
+    '0x800f0831' = 'CBS_E_STORE_CORRUPTION: component store is corrupt', $script:RepairAdvice
+    '0x80073712' = 'ERROR_SXS_COMPONENT_STORE_CORRUPT: component store is corrupt', $script:RepairAdvice
+    '0x800f081f' = 'CBS_E_SOURCE_MISSING: files needed for the update were not found', $script:RepairAdvice
     '0x800f0823' = 'CBS_E_NEW_SERVICING_STACK_REQUIRED: servicing stack is too old', 'Install the current servicing stack update first.'
     '0x80070070' = 'ERROR_DISK_FULL: not enough disk space', 'Free space on the system drive and retry.'
     '0x80070005' = 'Access denied', 'Check security software and permissions on the servicing folders.'
@@ -23,6 +39,7 @@ $script:ErrorCatalog = @{
     '0x80240438' = 'Update server endpoint is unreachable', 'Check network and proxy to the software update point.'
     '0x80244022' = 'Update server returned HTTP 503', 'Check the WSUS application pool on the software update point.'
     '0x87d00664' = 'SCCM update handler job was cancelled', 'Re-run the software update deployment evaluation cycle.'
+    '0x87d00692' = 'Group Policy overrides the update server set by SCCM', 'Find the domain GPO that sets the WSUS server and remove or align it. If there is none, rename Registry.pol, restart CcmExec and rescan.'
     '0x87d00668' = 'SCCM still detects the update as needed after installing it', 'Reboot, then run a software update scan.'
 }
 
@@ -108,6 +125,17 @@ $script:Collector = {
         })
     $hasSccm = @($services | Where-Object Name -eq 'CcmExec').Count -gt 0
 
+    # --- Boot partition -----------------------------------------------------
+    $bootFreeMB = Invoke-Section 'Boot partition' {
+        $partition = Get-Partition -ErrorAction Stop | Where-Object IsSystem | Select-Object -First 1
+        if ($partition) {
+            $volume = $partition | Get-Volume -ErrorAction Stop
+            if (-not $volume -or -not $volume.FileSystem) { throw 'Free space could not be read; this needs administrator rights.' }
+            [math]::Round($volume.SizeRemaining / 1MB, 1)
+        }
+    }
+    if ($null -eq $bootFreeMB) { $bootFreeMB = $null }
+
     # --- ccmcache ---------------------------------------------------------
     $cachePath = Join-Path $env:windir 'ccmcache'
     if ($hasSccm) {
@@ -115,6 +143,7 @@ $script:Collector = {
             Select-Object -First 1
         if ($config -and $config.Location) { $cachePath = $config.Location }
     }
+    $skipped = @{ Folders = 0; Cabs = 0 }
     $cache = @(Invoke-Section 'ccmcache' {
             if (-not (Test-Path -LiteralPath $cachePath -ErrorAction Stop)) {
                 if ($hasSccm) { throw "Cache folder $cachePath was not found." }
@@ -129,6 +158,7 @@ $script:Collector = {
                 if ($kbs.Count) {
                     [pscustomobject]@{ Folder = $folder.Name; CachedOn = ConvertTo-ServerTime $cachedOn; KBs = $kbs }
                 }
+                else { $skipped.Folders++ }
             }
         })
 
@@ -227,7 +257,14 @@ $script:Collector = {
         }
     )
 
+    # Logged at the boot that follows a crash, reset or power loss.
+    $crashes = @(Invoke-Section 'Unexpected shutdowns' {
+            Get-PatchEvent @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $cutoff } |
+                ForEach-Object { ConvertTo-ServerTime $_.TimeCreated }
+        })
+
     # --- Reboot state -------------------------------------------------------
+    $rollups = New-Object System.Collections.Generic.List[object]
     $reboot = Invoke-Section 'Reboot flags' {
         $session = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop
         $renames = @(Get-Property $session 'PendingFileRenameOperations')
@@ -238,14 +275,22 @@ $script:Collector = {
         $netlogon = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon' -ErrorAction SilentlyContinue
         $pendingXml = Get-Item -LiteralPath (Join-Path $env:windir 'WinSxS\pending.xml') -ErrorAction SilentlyContinue
         $pendingSince = if ($pendingXml) { ConvertTo-ServerTime $pendingXml.LastWriteTime } else { $null }
-        # CurrentState 96 (0x60) = install pending.
+        # CurrentState 96 (0x60) = install pending, 112 (0x70) = installed.
         $waiting = 0
         $packages = $hklm.OpenSubKey("$cbsKey\Packages")
         if ($packages) {
             foreach ($name in $packages.GetSubKeyNames()) {
                 $key = $packages.OpenSubKey($name)
                 if ($key) {
-                    if ($key.GetValue('CurrentState') -eq 96) { $waiting++ }
+                    $state = $key.GetValue('CurrentState')
+                    if ($state -eq 96) { $waiting++ }
+                    # The OS cumulative update, with its build and install date.
+                    if ($state -eq 112 -and $name -match '^Package_for_RollupFix~.*~~(\d+\.\d+)') {
+                        $ticks = ([int64]$key.GetValue('InstallTimeHigh') -shl 32) -bor ([int64]$key.GetValue('InstallTimeLow') -band 0xffffffffL)
+                        if ($ticks -gt 0) {
+                            $rollups.Add([pscustomobject]@{ Build = $Matches[1]; InstalledOn = ConvertTo-ServerTime ([datetime]::FromFileTime($ticks)) })
+                        }
+                    }
                     $key.Close()
                 }
             }
@@ -265,6 +310,8 @@ $script:Collector = {
     }
 
     if ($null -eq $reboot) { $reboot = $null }
+    $rollup = $rollups | Sort-Object InstalledOn -Descending | Select-Object -First 1
+    if ($null -eq $rollup) { $rollup = $null }
 
     # --- SCCM client --------------------------------------------------------
     $sccm = $null
@@ -275,6 +322,11 @@ $script:Collector = {
                         [pscustomobject]@{
                             KB = 'KB' + ($_.ArticleID -replace '\D'); Title = $_.Name; State = [int]$_.EvaluationState
                             Compliance = [int]$_.ComplianceState; Deadline = ConvertTo-ServerTime $_.Deadline
+                            Percent = [int]$_.PercentComplete; IgnoresWindow = [bool]$_.OverrideServiceWindows
+                            # The unit is undocumented. Windows are at most 1440
+                            # minutes, and run times are at least 5 minutes, so
+                            # 300 or more can only sensibly be seconds.
+                            MaxMinutes = if ($_.MaxExecutionTime -ge 300) { [int]($_.MaxExecutionTime / 60) } else { [int]$_.MaxExecutionTime }
                             Code = if ($_.ErrorCode) { '0x{0:x8}' -f $_.ErrorCode } else { $null }
                         }
                     }
@@ -297,17 +349,49 @@ $script:Collector = {
             Invoke-CimMethod -Namespace root\ccm\ClientSDK -ClassName CCM_ClientUtilities -MethodName DetermineIfRebootPending -ErrorAction Stop
         }
         if ($flag -and $reboot) { $reboot.SccmPending = [bool]($flag.RebootPending -or $flag.IsHardRebootPending) }
-        # Type 1 = all deployments, 4 = software updates.
-        $window = Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_ServiceWindow -ErrorAction SilentlyContinue |
-            Where-Object { $_.Type -in 1, 4 -and $_.EndTime -gt $now } | Sort-Object StartTime | Select-Object -First 1 |
-            ForEach-Object { [pscustomobject]@{ Start = ConvertTo-ServerTime $_.StartTime; End = ConvertTo-ServerTime $_.EndTime } }
-        if ($null -eq $window) { $window = $null }
+        # Type 1 = all deployments, 4 = software updates. By default the client
+        # ignores type 1 for updates as soon as a type 4 window exists.
+        $windows = @(Invoke-Section 'Maintenance windows' {
+                $all = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_ServiceWindow -ErrorAction Stop | Where-Object { $_.Type -in 1, 4 })
+                $type = if (@($all | Where-Object Type -eq 4).Count) { 4 } else { 1 }
+                $all | Where-Object { $_.Type -eq $type -and $_.EndTime -gt $now } | Sort-Object StartTime | ForEach-Object {
+                    [pscustomobject]@{
+                        Start = ConvertTo-ServerTime $_.StartTime; End = ConvertTo-ServerTime $_.EndTime
+                        Minutes = [int]($_.EndTime - $_.StartTime).TotalMinutes
+                    }
+                }
+            })
+        $policy = Invoke-Section 'Update policy' {
+            $client = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\CCM\CcmExec' -ErrorAction SilentlyContinue
+            $wu = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+            $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+            # A readable policy file starts with "PReg".
+            $polState = 'Absent'
+            $polPath = Join-Path $env:windir 'System32\GroupPolicy\Machine\Registry.pol'
+            if (Test-Path -LiteralPath $polPath) {
+                $stream = New-Object System.IO.FileStream($polPath, 'Open', 'Read', 'ReadWrite, Delete')
+                try {
+                    $bytes = New-Object byte[] 4
+                    $read = $stream.Read($bytes, 0, 4)
+                    $polState = if ($read -eq 4 -and [System.Text.Encoding]::ASCII.GetString($bytes) -ceq 'PReg') { 'Valid' } else { 'Corrupt' }
+                }
+                finally { $stream.Dispose() }
+            }
+            [pscustomobject]@{
+                ProvisioningMode = [string]$(if ($client) { Get-Property $client 'ProvisioningMode' }) -eq 'true'
+                UpdateServer     = [string]$(if ($wu) { Get-Property $wu 'WUServer' })
+                UseServer        = [bool]$(if ($au) { Get-Property $au 'UseWUServer' })
+                RegistryPol      = $polState
+            }
+        }
+        if ($null -eq $policy) { $policy = $null }
         $sccm = [pscustomobject]@{
             Version    = (Get-CimInstance -Namespace root\ccm -ClassName SMS_Client -ErrorAction SilentlyContinue).ClientVersion
             LastScan   = $lastScan
             Deployed   = $deployed
             Scan       = $scan
-            NextWindow = $window
+            Windows    = $windows
+            Policy     = $policy
         }
     }
 
@@ -318,8 +402,10 @@ $script:Collector = {
         # Codes that show up constantly on healthy servers: invalid package,
         # unknown feature name, and a benign unpack state.
         $noise = '0x800f0805', '0x800f080c', '0x800f0816'
-        $files = Get-ChildItem -LiteralPath (Join-Path $env:windir 'Logs\CBS') -Filter '*.log' -File -ErrorAction Stop |
-            Where-Object { $_.Name -like 'CBS*' -and $_.LastWriteTime -ge $cutoff }
+        $all = @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'Logs\CBS') -Filter 'CBS*' -File -ErrorAction Stop |
+                Where-Object { $_.LastWriteTime -ge $cutoff })
+        $skipped.Cabs = @($all | Where-Object Extension -eq '.cab').Count
+        $files = @($all | Where-Object Extension -eq '.log')
         foreach ($file in $files) {
             $reader = Open-LogReader $file.FullName
             try {
@@ -344,9 +430,9 @@ $script:Collector = {
         Invoke-Section 'SCCM client logs' {
             $logPath = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\CCM\Logging\@Global' -ErrorAction SilentlyContinue).LogDirectory
             if (-not $logPath) { $logPath = Join-Path $env:windir 'CCM\Logs' }
-            $pattern = New-Object regex '<!\[LOG\[(?<m>.*?)\]LOG\]!><time="(?<t>\d\d:\d\d:\d\d)[^"]*" date="(?<d>[\d-]+)"[^>]*? type="3"', 'Singleline, Compiled'
+            $pattern = New-Object regex '<!\[LOG\[(?<m>.*?)\]LOG\]!><time="(?<t>\d\d:\d\d:\d\d)[^"]*" date="(?<d>[\d-]+)"[^>]*? type="(?<k>\d)"', 'Singleline, Compiled'
             $files = Get-ChildItem -LiteralPath $logPath -Filter '*.log' -File -ErrorAction Stop | Where-Object {
-                $_.LastWriteTime -ge $cutoff -and $_.Name -match '^(WUAHandler|UpdatesHandler|UpdatesDeployment|ScanAgent|CAS|ContentTransferManager|RebootCoordinator)(-\d.*)?\.log$'
+                $_.LastWriteTime -ge $cutoff -and $_.Name -match '^(WUAHandler|UpdatesHandler|UpdatesDeployment|ScanAgent|CAS|ContentTransferManager|DataTransferService|LocationServices|RebootCoordinator)(-\d.*)?\.log$'
             }
             foreach ($file in $files) {
                 $reader = Open-LogReader $file.FullName
@@ -356,6 +442,8 @@ $script:Collector = {
                     foreach ($entry in ($reader.ReadToEnd() -split '(?=<!\[LOG\[)')) {
                         $match = $pattern.Match($entry)
                         if (-not $match.Success) { continue }
+                        # Type 3 = error. Policy conflicts can be logged lower.
+                        if ($match.Groups['k'].Value -ne '3' -and $match.Groups['m'].Value -notmatch 'overwritten by a higher authority|Unable to read existing WUA Group Policy') { continue }
                         $time = [datetime]::MinValue
                         if (-not [datetime]::TryParseExact($match.Groups['d'].Value + ' ' + $match.Groups['t'].Value, 'M-d-yyyy HH:mm:ss', [cultureinfo]::InvariantCulture, 'None', [ref]$time)) { continue }
                         if ($time -lt $cutoff) { continue }
@@ -381,7 +469,10 @@ $script:Collector = {
             CollectedAt    = ConvertTo-ServerTime $now
             System         = $system
             Services       = $services
-            CachePath      = $cachePath
+            BootFreeMB     = $bootFreeMB
+            Rollup         = $rollup
+            Crashes        = $crashes
+            Skipped        = [pscustomobject]$skipped
             Cache          = $cache
             Installed      = $installed
             Attempts       = $attempts
@@ -472,13 +563,21 @@ function Resolve-PatchUpdate {
         elseif ($deployRow -and $deployRow.State -in 8, 9, 10) {
             $status = 'PendingReboot'; $evidence = 'SCCM reports it is waiting for a reboot'
         }
+        elseif ($deployRow -and $deployRow.State -eq 12) {
+            $status = 'Installed'; $evidence = 'SCCM reports the install is complete'
+        }
+        elseif ($deployRow -and $script:ActiveStates.ContainsKey([int]$deployRow.State)) {
+            $status = 'InProgress'; $evidence = "SCCM is $($script:ActiveStates[[int]$deployRow.State])" + $(if ($deployRow.Percent) { " ($($deployRow.Percent)%)" })
+        }
         elseif ($deployRow -and $deployRow.State -eq 13) {
             $status = 'Failed'; $code = $deployRow.Code; $evidence = "SCCM: $(Get-PatchErrorText $code)"
         }
         elseif (($deployRow -and $deployRow.Compliance -eq 0) -or ($scanRow -and $scanRow.Status -eq 'Missing')) {
             $status = 'Missing'
-            $evidence = if ($deployRow -and $deployRow.State -eq 14) { 'Waiting for a maintenance window' }
-            elseif ($deployRow) { 'Deployed by SCCM, no install attempt logged' }
+            $evidence = if ($deployRow -and $script:WaitingStates.ContainsKey([int]$deployRow.State)) { $script:WaitingStates[[int]$deployRow.State] }
+            elseif ($deployRow -and $deployRow.Deadline -and $deployRow.Deadline -gt $Data.CollectedAt) { "Deployed, not started; deadline $($deployRow.Deadline.ToString('yyyy-MM-dd HH:mm'))" }
+            elseif ($deployRow -and $deployRow.Deadline) { "Deployed, not started although the deadline passed $($deployRow.Deadline.ToString('yyyy-MM-dd HH:mm'))" }
+            elseif ($deployRow) { 'Deployed by SCCM, not started; no deadline set' }
             else { 'SCCM scan says it is needed' }
         }
         else {
@@ -537,11 +636,11 @@ function ConvertTo-PatchReport {
     $lastBoot = if ($Data.System) { $Data.System.LastBoot } else { $null }
     $updates = @(Resolve-PatchUpdate -Data $Data -KB $KB)
     $failed = @($updates | Where-Object Status -eq 'Failed')
-    $missing = @($updates | Where-Object Status -eq 'Missing')
+    $missing = @($updates | Where-Object Status -in 'Missing', 'InProgress')
     $pending = @($updates | Where-Object Status -eq 'PendingReboot')
     $unverified = @($updates | Where-Object Status -eq 'Unverified')
     $findings = [System.Collections.Generic.List[object]]::new()
-    $state = @{ Reboot = $false; Stale = $false; Sccm = $false; Fault = $false; Review = $false }
+    $state = @{ Reboot = $false; Stale = $false; Sccm = $false; Fault = $false; Review = $false; Behind = $false }
 
     foreach ($row in $failed) {
         $findings.Add((ConvertTo-PatchFinding FAIL "$($row.KB) failed to install $($row.ErrorCode) - $($row.Evidence)" (Get-PatchErrorAction $row.ErrorCode)))
@@ -556,6 +655,10 @@ function ConvertTo-PatchReport {
             if ($flags.ComputerRename) { 'computer rename' }
             if ($flags.DomainJoin) { 'domain join' }
         )
+        if ($flags.CbsPackages -and -not $reasons.Count) {
+            $state.Review = $true
+            $findings.Add((ConvertTo-PatchFinding WARN "$($flags.CbsPackages) package(s) are still waiting to install, but Windows is not asking for a reboot" 'Reboot once. If the count stays, servicing may be stuck.'))
+        }
         if ($flags.PendingXml -and $lastBoot -and $flags.PendingXml -lt $lastBoot) {
             $state.Fault = $true
             $findings.Add((ConvertTo-PatchFinding FAIL "pending.xml from $($flags.PendingXml.ToString('yyyy-MM-dd HH:mm')) survived the last boot; servicing may be stuck" 'Reboot once more. If it is still there, repair servicing before patching; do not delete the file.'))
@@ -574,11 +677,52 @@ function ConvertTo-PatchReport {
     }
 
     if ($missing.Count) {
-        $findings.Add((ConvertTo-PatchFinding WARN "Not installed: $(@($missing | ForEach-Object KB) -join ', ')" 'Check the deployment deadline and maintenance window, then install from Software Center.'))
+        $findings.Add((ConvertTo-PatchFinding WARN "Not installed: $(@($missing | ForEach-Object KB) -join ', ')" 'The Evidence column shows what each one is waiting for.'))
+
+        # An update only starts if its run time plus 5 minutes fits the window.
+        $windows = @(if ($Data.Sccm) { $Data.Sccm.Windows })
+        $tooLong = @(if ($windows.Count) {
+                $longest = ($windows | Measure-Object Minutes -Maximum).Maximum
+                $Data.Sccm.Deployed | Where-Object { $_.KB -in @($missing | ForEach-Object KB) -and -not $_.IgnoresWindow -and $_.MaxMinutes + 5 -gt $longest }
+            })
+        if ($tooLong.Count) {
+            $names = @($tooLong | ForEach-Object { "$($_.KB) ($($_.MaxMinutes) min)" }) -join ', '
+            $findings.Add((ConvertTo-PatchFinding FAIL "Maintenance window is too short: longest is $longest min, but SCCM reserves the maximum run time plus 5 min for $names" 'Extend the window or lower the maximum run time of the update in SCCM.'))
+        }
+    }
+
+    # Download errors matter only while there is something left to download.
+    $outstanding = $missing.Count -or -not @($Data.Cache).Count
+    $contentError = $Data.LogErrors | Where-Object { $_.Source -in 'CAS.log', 'ContentTransferManager.log', 'DataTransferService.log', 'LocationServices.log' } |
+        Sort-Object LastSeen -Descending | Select-Object -First 1
+    if ($outstanding -and $contentError -and ($now - $contentError.LastSeen).TotalDays -le 7) {
+        $state.Sccm = $true
+        $findings.Add((ConvertTo-PatchFinding WARN "Content download problem in $($contentError.Source) $($contentError.LastSeen.ToString('yyyy-MM-dd HH:mm')): $($contentError.Code) $($contentError.Message)" 'Check that the content is on the distribution point and the server is in a boundary group.'))
+    }
+
+    # Judged from this server alone, since there is no catalog to compare with.
+    if ($Data.Rollup) {
+        $age = [int][math]::Floor(($now - $Data.Rollup.InstalledOn).TotalDays)
+        if ($age -gt $script:MaxRollupAgeDays) {
+            $state.Behind = $true
+            $findings.Add((ConvertTo-PatchFinding WARN "Last Windows cumulative update ($($Data.Rollup.Build)) was installed $age days ago, on $($Data.Rollup.InstalledOn.ToString('yyyy-MM-dd'))" 'At least one monthly update was probably missed. Check that the server is in the right collection and the deployment is active.'))
+        }
+    }
+
+    foreach ($crash in $Data.Crashes) {
+        $nearby = $Data.Attempts | Where-Object { $_.KB -notin $script:IgnoredKBs -and [math]::Abs(($_.Time - $crash).TotalHours) -le 2 } | Select-Object -First 1
+        if ($nearby) {
+            $state.Review = $true
+            $findings.Add((ConvertTo-PatchFinding WARN "Unexpected shutdown or reset around $($crash.ToString('yyyy-MM-dd HH:mm')), within 2 hours of patching ($($nearby.KB))" 'Check whether the VM was reset or its host failed. Use -CheckComponentStore to rule out corruption.'))
+        }
+    }
+    if ($null -ne $Data.BootFreeMB -and $Data.BootFreeMB -lt 15) {
+        $state.Fault = $true
+        $findings.Add((ConvertTo-PatchFinding FAIL "Boot (EFI/System Reserved) partition has only $($Data.BootFreeMB) MB free" 'Updates can fail with 0x800f0922 below about 15 MB. Free up or extend the partition.'))
     }
     if ($unverified.Count) {
         $state.Review = $true
-        $findings.Add((ConvertTo-PatchFinding WARN "Could not confirm: $(@($unverified | ForEach-Object KB) -join ', ')" 'May not apply to this server. Check the update in SCCM or the Update Catalog.'))
+        $findings.Add((ConvertTo-PatchFinding WARN "Could not confirm: $(@($unverified | ForEach-Object KB) -join ', ')" 'May not apply to this server. Check its applicability in the SCCM console.'))
     }
 
     $ccmExec = $Data.Services | Where-Object Name -eq 'CcmExec' | Select-Object -First 1
@@ -593,6 +737,21 @@ function ConvertTo-PatchReport {
     elseif ($Data.Sccm.LastScan -and ($now - $Data.Sccm.LastScan).TotalDays -gt 7) {
         $state.Sccm = $true
         $findings.Add((ConvertTo-PatchFinding WARN "Last SCCM update scan was $($Data.Sccm.LastScan.ToString('yyyy-MM-dd')), more than 7 days ago" 'Run the software update scan cycle and check WUAHandler.log.'))
+    }
+    $policy = if ($Data.Sccm) { $Data.Sccm.Policy } else { $null }
+    if ($policy) {
+        if ($policy.ProvisioningMode) {
+            $state.Sccm = $true
+            $findings.Add((ConvertTo-PatchFinding FAIL 'SCCM client is stuck in provisioning mode, so it may not receive policy' 'Run the SMS_Client method SetClientProvisioningMode with false. Changing the registry value alone is not enough.'))
+        }
+        if ($policy.RegistryPol -eq 'Corrupt') {
+            $state.Sccm = $true
+            $findings.Add((ConvertTo-PatchFinding FAIL 'Local Group Policy file Registry.pol is corrupt, which breaks update scans' 'Rename C:\Windows\System32\GroupPolicy\Machine\Registry.pol, restart CcmExec, then rescan.'))
+        }
+        if (-not $policy.UpdateServer -or -not $policy.UseServer) {
+            $state.Sccm = $true
+            $findings.Add((ConvertTo-PatchFinding WARN 'Windows Update is not pointed at a software update point' 'Run a software update scan. If the policy does not come back, check for a conflicting GPO.'))
+        }
     }
     foreach ($service in $Data.Services | Where-Object { $_.StartType -eq 'Disabled' }) {
         $state.Fault = $true
@@ -615,7 +774,7 @@ function ConvertTo-PatchReport {
     }
     if ($Data.ComponentStore -and $Data.ComponentStore -ne 'Healthy') {
         $state.Fault = $true
-        $findings.Add((ConvertTo-PatchFinding FAIL "Component store is $($Data.ComponentStore)" 'Run DISM /Online /Cleanup-Image /RestoreHealth.'))
+        $findings.Add((ConvertTo-PatchFinding FAIL "Component store is $($Data.ComponentStore)" $script:RepairAdvice))
     }
     if ($Data.System -and $Data.System.FreeGB -lt 10) {
         $low = $Data.System.FreeGB -lt 5
@@ -628,6 +787,11 @@ function ConvertTo-PatchReport {
         $findings.Add((ConvertTo-PatchFinding WARN "No update content reached ccmcache in the last $Days days" 'Check collection membership, the deployment and distribution point content.'))
     }
 
+    $notes = @(
+        if ($Data.Skipped.Folders) { [pscustomobject]@{ Area = 'Cached content'; Detail = "$($Data.Skipped.Folders) recent folder(s) have no KB number in any file name (usually applications)" } }
+        if ($Data.Skipped.Cabs) { [pscustomobject]@{ Area = 'Older CBS logs'; Detail = "$($Data.Skipped.Cabs) compressed .cab file(s) were not read" } }
+    )
+
     # Without these, "no problem found" would only mean "could not look".
     $essential = @($Data.Gaps | Where-Object Area -in 'System', 'ccmcache', 'Installed updates', 'Setup event log', 'System event log', 'Reboot flags')
 
@@ -637,6 +801,7 @@ function ConvertTo-PatchReport {
     elseif ($missing.Count) { 'UpdatesMissing', "$($missing.Count) update(s) not installed, no failure logged" }
     elseif ($essential.Count) { 'Incomplete', 'Some checks could not run; see Not checked' }
     elseif ($state.Sccm) { 'SccmIssue', 'No failed updates on the server; the SCCM client needs attention' }
+    elseif ($state.Behind) { 'OutOfDate', 'No failure logged, but the server is behind on Windows updates' }
     elseif ($state.Stale) { 'StaleRebootFlag', 'Server is fine; SCCM is holding an old reboot flag' }
     elseif ($state.Review) { 'Review', 'No failure found, but something needs a look' }
     else { 'Healthy', 'No patching problem found on this server' }
@@ -652,7 +817,9 @@ function ConvertTo-PatchReport {
         FreeGB       = if ($Data.System) { $Data.System.FreeGB } else { $null }
         SccmVersion  = if ($Data.Sccm) { $Data.Sccm.Version } else { $null }
         LastScan     = if ($Data.Sccm) { $Data.Sccm.LastScan } else { $null }
-        NextWindow   = if ($Data.Sccm) { $Data.Sccm.NextWindow } else { $null }
+        NextWindow   = if ($Data.Sccm) { $Data.Sccm.Windows | Select-Object -First 1 } else { $null }
+        UpdateServer = if ($policy) { $policy.UpdateServer } else { $null }
+        LastRollup   = $Data.Rollup
         Days         = $Days
         CachedCount  = @($updates | Where-Object CachedOn).Count
         FailedCount  = $failed.Count
@@ -661,7 +828,7 @@ function ConvertTo-PatchReport {
         Updates      = $updates
         RebootFlags  = $Data.Reboot
         LogErrors    = @($Data.LogErrors)
-        NotChecked   = @($Data.Gaps)
+        NotChecked   = @($Data.Gaps) + $notes
         CollectedAt  = $now
     }
 }
@@ -678,7 +845,7 @@ function ConvertTo-UnreachableReport {
     [pscustomobject]@{
         PSTypeName = 'PatchInfo.Report'; ServerName = $ServerName; Verdict = 'Unreachable'
         Summary = if ($denied) { 'Access denied' } else { 'Could not connect' }
-        OS = $null; Build = $null; LastBoot = $null; FreeGB = $null; SccmVersion = $null; LastScan = $null; NextWindow = $null; Days = $null
+        OS = $null; Build = $null; LastBoot = $null; FreeGB = $null; SccmVersion = $null; LastScan = $null; NextWindow = $null; UpdateServer = $null; LastRollup = $null; Days = $null
         CachedCount = $null; FailedCount = $null; MissingCount = $null
         Findings = @(ConvertTo-PatchFinding FAIL $Message $action)
         Updates = @(); RebootFlags = $null; LogErrors = @(); NotChecked = @(); CollectedAt = $null
@@ -718,10 +885,11 @@ function Format-PatchReport {
         $out.Add(" OS         $($Report.OS) ($($Report.Build))")
         $age = [int][math]::Floor(($Report.CollectedAt - $Report.LastBoot).TotalDays)
         $out.Add(" Last boot  $($Report.LastBoot.ToString('yyyy-MM-dd HH:mm')) ($age days ago)    C: free  $($Report.FreeGB) GB")
+        if ($Report.LastRollup) { $out.Add(" Last CU    $($Report.LastRollup.Build) installed $($Report.LastRollup.InstalledOn.ToString('yyyy-MM-dd HH:mm'))") }
     }
     if ($Report.SccmVersion) {
         $scan = if ($Report.LastScan) { $Report.LastScan.ToString('yyyy-MM-dd HH:mm') } else { 'unknown' }
-        $window = if ($Report.NextWindow) { $Report.NextWindow.Start.ToString('yyyy-MM-dd HH:mm') } else { 'none found' }
+        $window = if ($Report.NextWindow) { $Report.NextWindow.Start.ToString('yyyy-MM-dd HH:mm') } else { 'none set' }
         $out.Add(" SCCM       client $($Report.SccmVersion)    last scan $scan    next window $window")
     }
 
@@ -742,7 +910,7 @@ function Format-PatchReport {
     if ($Report.Updates.Count) {
         $out.Add(''); $out.Add(" UPDATES (last $($Report.Days) days)")
         $out.Add(('  {0,-10} {1,-14} {2,-11} {3}' -f 'KB', 'Status', 'Cached', 'Evidence'))
-        $rank = @{ Failed = 0; PendingReboot = 1; Missing = 2; Unverified = 3 }
+        $rank = @{ Failed = 0; PendingReboot = 1; Missing = 2; InProgress = 3; Unverified = 4 }
         $sorted = $Report.Updates | Sort-Object { if ($rank.ContainsKey($_.Status)) { $rank[$_.Status] } else { 9 } }, KB
         foreach ($row in $sorted) {
             $cached = if ($row.CachedOn) { $row.CachedOn.ToString('yyyy-MM-dd') } else { '-' }
@@ -792,8 +960,11 @@ function Get-PatchInfo {
     .DESCRIPTION
     Finds the KBs that SCCM downloaded to ccmcache recently and compares them with
     what is installed, then checks install failures, reboot flags, SCCM client
-    state, servicing logs and disk space. Each server gets one verdict, the
-    findings behind it and a suggested next step.
+    state, update policy, maintenance windows, servicing logs and disk space. Each
+    server gets one verdict, the findings behind it and a suggested next step.
+
+    Everything is read from the server itself. No internet access is needed on
+    either side, so "out of date" is judged by age, not against a catalog.
 
     The command is read-only. It runs over PowerShell remoting (WinRM), and
     several servers are queried in parallel.
@@ -806,6 +977,7 @@ function Get-PatchInfo {
     UpdatesMissing   Updates are not installed, but no failure was logged.
     PatchFailed      One or more updates failed to install.
     ServerFault      Low disk, disabled service, corrupt store or stuck servicing.
+    OutOfDate        No failure, but no Windows cumulative update for over 40 days.
     Review           No failure found, but something could not be confirmed.
     Incomplete       Key checks could not run, usually because of permissions.
     Unreachable      Could not connect.

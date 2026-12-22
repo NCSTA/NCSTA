@@ -5,7 +5,7 @@ BeforeAll {
     Import-Module "$PSScriptRoot\..\PatchInfo\PatchInfo.psd1" -Force
     $script:RealWindir = $env:windir
     $fake = Join-Path $TestDrive 'Windows'
-    foreach ($folder in 'ccmcache\1', 'ccmcache\2', 'ccmcache\3', 'Logs\CBS', 'WinSxS', 'CCM\Logs') { $null = New-Item -ItemType Directory -Force (Join-Path $fake $folder) }
+    foreach ($folder in 'ccmcache\1', 'ccmcache\2', 'ccmcache\3', 'Logs\CBS', 'WinSxS', 'CCM\Logs', 'System32\GroupPolicy\Machine') { $null = New-Item -ItemType Directory -Force (Join-Path $fake $folder) }
 
     Set-Content "$fake\ccmcache\1\windows10.0-kb5000001-x64.cab" 'x'
     Set-Content "$fake\ccmcache\2\windows11.0-kb5000002-x64.msu" 'x'
@@ -13,6 +13,8 @@ BeforeAll {
     $old = (Get-Date).AddDays(-60)
     $folder = Get-Item "$fake\ccmcache\2"; $folder.CreationTime = $old; $folder.LastWriteTime = $old
     Set-Content "$fake\WinSxS\pending.xml" '<x/>'
+    Set-Content "$fake\System32\GroupPolicy\Machine\Registry.pol" 'garbage'
+    Set-Content "$fake\Logs\CBS\CbsPersist_1.cab" 'x'
 
     $recent = (Get-Date).AddDays(-1); $stamp = $recent.ToString('yyyy-MM-dd HH:mm:ss'); $oldStamp = $old.ToString('yyyy-MM-dd HH:mm:ss')
     Set-Content "$fake\Logs\CBS\CBS.log" @(
@@ -24,7 +26,8 @@ BeforeAll {
         "$stamp, Info                  CBS    Appl: detect complete"
     )
     $ccm = { param($Text, $Type) '<![LOG[{0}]LOG]!><time="{1}.123+300" date="{2}" component="WUAHandler" context="" type="{3}" thread="1" file="a.cpp:1">' -f $Text, $recent.ToString('HH:mm:ss'), $recent.ToString('MM-dd-yyyy'), $Type }
-    Set-Content "$fake\CCM\Logs\WUAHandler.log" @((& $ccm 'Scan started' 1), (& $ccm "OnSearchComplete - Failed to end search job.`r`nError = 0x80072ee2." 3))
+    Set-Content "$fake\CCM\Logs\WUAHandler.log" @((& $ccm 'Scan started' 1), (& $ccm "OnSearchComplete - Failed to end search job.`r`nError = 0x80072ee2." 3), (& $ccm 'Group policy settings were overwritten by a higher authority (Domain Controller) to: Server  and Policy NOT CONFIGURED. Error = 0x87d00692' 2))
+    Set-Content "$fake\CCM\Logs\DataTransferService.log" (& $ccm 'Job failed (0x80070002)' 3)
     Set-Content "$fake\CCM\Logs\Unrelated.log" (& $ccm 'Not a patching log' 3)
 
     # Functions win over cmdlets, so these stand in for the SCCM client.
@@ -33,10 +36,11 @@ BeforeAll {
         [CmdletBinding()] param([Parameter(Position = 0)]$ClassName, $Namespace, $Property, $Filter)
         switch ($ClassName) {
             'CacheConfig' { [pscustomobject]@{ Location = "$env:windir\ccmcache" } }
-            'CCM_SoftwareUpdate' { [pscustomobject]@{ ArticleID = '5000001'; Name = 'Title'; EvaluationState = [uint32]13; ComplianceState = [uint32]0; ErrorCode = [uint32]2278557288; Deadline = Get-Date } }
+            'CCM_SoftwareUpdate' { [pscustomobject]@{ ArticleID = '5000001'; Name = 'Title'; EvaluationState = [uint32]13; ComplianceState = [uint32]0; ErrorCode = [uint32]2278557288; Deadline = Get-Date; PercentComplete = [uint32]0; OverrideServiceWindows = $false; MaxExecutionTime = [uint32]3600 }
+            [pscustomobject]@{ ArticleID = '5000007'; Name = 'Title'; EvaluationState = [uint32]5; ComplianceState = [uint32]0; ErrorCode = [uint32]0; Deadline = $null; PercentComplete = [uint32]40; OverrideServiceWindows = $true; MaxExecutionTime = [uint32]60 } }
             'CCM_UpdateStatus' { [pscustomobject]@{ Article = '5000001'; Status = 'Missing'; Title = 'Title'; ScanTime = Get-Date } }
             'SMS_Client' { [pscustomobject]@{ ClientVersion = '5.00.9132' } }
-            'CCM_ServiceWindow' { [pscustomobject]@{ Type = 6; StartTime = Get-Date; EndTime = (Get-Date).AddDays(1) }; [pscustomobject]@{ Type = 4; StartTime = (Get-Date).AddDays(2); EndTime = (Get-Date).AddDays(3) } }
+            'CCM_ServiceWindow' { [pscustomobject]@{ Type = 1; StartTime = (Get-Date).AddHours(2); EndTime = (Get-Date).AddHours(9) }; [pscustomobject]@{ Type = 6; StartTime = Get-Date; EndTime = (Get-Date).AddDays(1) }; [pscustomobject]@{ Type = 4; StartTime = (Get-Date).AddDays(2); EndTime = (Get-Date).AddDays(3) } }
             default { CimCmdlets\Get-CimInstance @PSBoundParameters }
         }
     }
@@ -62,7 +66,22 @@ Describe 'Collector' {
         $Data.Sccm.Scan[0].Status | Should -Be 'Missing'
         $Data.Sccm.LastScan | Should -BeOfType [datetime]
         $Data.Reboot.SccmPending | Should -BeTrue
-        ($Data.Sccm.NextWindow.Start - (Get-Date)).TotalDays | Should -BeGreaterThan 1
+    }
+    It 'uses update windows and ignores the other types' {
+        @($Data.Sccm.Windows).Count | Should -Be 1
+        $Data.Sccm.Windows[0].Minutes | Should -Be 1440
+    }
+    It 'reads the maximum run time whether stored in seconds or minutes' {
+        $Data.Sccm.Deployed.MaxMinutes | Should -Be 60, 60
+    }
+    It 'detects a corrupt policy file' { $Data.Sccm.Policy.RegistryPol | Should -Be 'Corrupt' }
+    It 'counts what it skipped' {
+        $Data.Skipped.Folders | Should -Be 1
+        $Data.Skipped.Cabs | Should -Be 1
+    }
+    It 'reads the installed cumulative update from the servicing registry' {
+        $Data.Rollup.Build | Should -Match '^\d+\.\d+$'
+        $Data.Rollup.InstalledOn | Should -BeOfType [datetime]
     }
     It 'finds pending.xml' { $Data.Reboot.PendingXml | Should -BeOfType [datetime] }
     It 'groups CBS failures and drops noise and old lines' {
@@ -74,9 +93,10 @@ Describe 'Collector' {
     }
     It 'reads multi-line errors from patching logs only' {
         $ccm = @($Data.LogErrors | Where-Object Source -ne 'CBS.log')
-        $ccm.Count | Should -Be 1
-        $ccm[0].Source | Should -Be 'WUAHandler.log'
-        $ccm[0].Code | Should -Be '0x80072ee2'
+        $ccm.Count | Should -Be 3
+        ($ccm.Source | Sort-Object -Unique) | Should -Be 'DataTransferService.log', 'WUAHandler.log'
+        $ccm.Code | Should -Contain '0x80072ee2'
+        $ccm.Code | Should -Contain '0x87d00692'
     }
     It 'produces a report end to end' {
         $report = InModuleScope PatchInfo -Parameters @{ Data = $Data } { param($Data) ConvertTo-PatchReport -ServerName x -Data $Data -Days 30 }
