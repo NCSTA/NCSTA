@@ -33,6 +33,7 @@ PowerShell tooling and Splunk searches for Windows infrastructure administration
 | [Certificate-Metadata](Compliance/Certificate-Metadata/README.md) | Collects per-certificate PKI metadata from Windows servers over WinRM |
 | [Crypto-Inventory](Compliance/Crypto-Inventory/README.md) | Remotely collects cryptographic posture data from Windows servers |
 | [Nessus-Merge](Compliance/Nessus-Merge/README.md) | Merges Nessus scan exports into master workbooks per zone and role |
+| [PFX-Cert-Removal-Notice](Compliance/PFX-Cert-Removal-Notice/README.md) | Emails server owners the .pfx/.p12 files found by SCCM, per the STIG |
 | [Resolve-SID](Compliance/Resolve-SID/README.md) | Tells orphaned SIDs apart from SIDs of unreachable domains |
 | [Server-Protocol-Audit](Compliance/Server-Protocol-Audit/README.md) | Read-only check of SSL/TLS protocol status and cipher-suite order |
 | [Server-QA-Checker](Compliance/Server-QA-Checker/README.md) | Validates Windows server build state against JSON templates |

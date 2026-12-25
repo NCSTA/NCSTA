@@ -1,0 +1,19 @@
+Name,Domain,Server Owner Email,Caption,FilePath,FileName,ModifiedDate
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_001.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_002.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_003.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_004.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_005.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_006.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_007.pfx,10/16/2026 15:49
+SERVER_02,DOMAIN_01.example.com,Owner01@Example.com,Microsoft Windows Server 2019 Standard,C:\Temp,abc.pfx,9/3/2026 8:05
+SERVER_02,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2019 Standard,D:\Apps\Vendor,abcdefghijklmnopqrstuv.p12,9/3/2026 8:05
+SERVER_02,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2019 Standard,D:\Apps\Vendor,a.pfx,12/1/2026 23:59
+SERVER_03,DOMAIN_02.example.com,app-team-a@example.com; app-team-b@example.com,Microsoft Windows Server 2025 Datacenter,E:\Program Files\Some Very Long Vendor Name Incorporated\Enterprise Application Suite\Version 12.4.7.1123\Configuration\Security\Certificates\Imported\Backups\2026-10-16_Before_Upgrade_Do_Not_Delete,ThisIsAnExtremelyLongCertificateFileNameWithNoSpacesAtAll_wildcard_example_com_2026.pfx,10/16/2026 3:49 PM
+SERVER_03,DOMAIN_02.example.com,"app-team-b@example.com,app-team-a@example.com",Microsoft Windows Server 2025 Datacenter,C:\Users\svc_install\Downloads,web cert (2026) & backup <old>.p12,2026-11-02 10:15:00
+SERVER_04,DOMAIN_02.example.com,owner03@example.com,Microsoft Windows Server 2016 Standard,C:\inetpub\certs,iis.pfx,not a date
+SERVER_05,DOMAIN_03.example.com,owner04@example.com,Microsoft Windows Server 2012 R2 Standard,C:\Install,=cmd.p12,
+SERVER_06,DOMAIN_03.example.com,,Microsoft Windows Server 2022 Standard,C:\Temp,orphan.pfx,10/16/2026 15:49
+SERVER_07,DOMAIN_03.example.com,not-an-email,Microsoft Windows Server 2022 Standard,C:\Temp,bad-owner.pfx,10/16/2026 15:49
+SERVER_01,DOMAIN_01.example.com,owner01@example.com,Microsoft Windows Server 2022 Datacenter,C:\ProgramData\Citrix\Storefront Install\3.32.20.100\Certificates,CERT_001.pfx,10/16/2026 15:49
+,,,,,,
